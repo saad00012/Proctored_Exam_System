@@ -44,6 +44,7 @@ Thumbs.db
 *.user
 
 # === Misc ===
+backups/
 backend.zip
 *.zip
 .kotlin/

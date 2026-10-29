@@ -9,6 +9,7 @@ const violationRoutes = require('./routes/violations');
 const paperRoutes = require('./routes/papers');
 const teacherRoutes = require('./routes/teacher');
 const adminRoutes = require('./routes/admin');
+const archiveRoutes = require('./routes/archive');
 const { startSweepService } = require('./services/sweepService');
 
 const app = express();
@@ -87,6 +88,7 @@ app.use('/', violationRoutes);
 app.use('/', paperRoutes);
 app.use('/teacher', teacherRoutes);
 app.use('/admin', adminRoutes);
+app.use('/', archiveRoutes);
 
 // Global Error Handler
 app.use((err, req, res, next) => {

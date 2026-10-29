@@ -17,6 +17,7 @@ import QuestionBank from './components/QuestionBank';
 import HelpCenter from './components/HelpCenter';
 import AppDownload from './components/AppDownload';
 import BroadcastNotice from './components/BroadcastNotice';
+import ArchiveVault from './components/ArchiveVault';
 import API_BASE_URL from './config';
 import { parseApiResponse } from './utils/api';
 
@@ -487,6 +488,12 @@ function App() {
                 onClick={() => setActiveTab('users')}
               >
                 <span className="sidebar-icon">🔐</span> User Management
+              </div>
+              <div
+                className={`sidebar-link ${activeTab === 'archive' ? 'active' : ''}`}
+                onClick={() => setActiveTab('archive')}
+              >
+                <span className="sidebar-icon">🏛️</span> Archive Vault
               </div>
               <div
                 className={`sidebar-link ${activeTab === 'auditlog' ? 'active' : ''}`}
@@ -1061,6 +1068,7 @@ function App() {
 
         {activeTab === 'live' && <LiveMonitor user={user} />}
         {activeTab === 'history' && <ExamHistory user={user} />}
+        {activeTab === 'archive' && isSuperAdmin && <ArchiveVault />}
         {activeTab === 'papers' && <PaperUpload user={user} />}
         {activeTab === 'students' && <StudentDirectory />}
         {activeTab === 'settings' && <TeacherSettings user={user} />}

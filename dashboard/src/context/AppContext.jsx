@@ -57,13 +57,13 @@ export function AppProvider({ children }) {
   const [hasHistoryLoaded, setHasHistoryLoaded] = useState(false);
 
   // Helper to fetch fresh ID token
-  const getAuthToken = useCallback(async () => {
+  const getAuthToken = useCallback(async (forceRefresh = false) => {
     try {
       if (auth && auth.currentUser) {
-        return await auth.currentUser.getIdToken(true);
+        return await auth.currentUser.getIdToken(forceRefresh);
       }
     } catch (e) {
-      console.warn('Could not get fresh token:', e);
+      console.warn('Could not get token:', e);
     }
     return user?.token || '';
   }, [user]);
