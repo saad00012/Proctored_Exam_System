@@ -1,11 +1,29 @@
 const { db, admin } = require('../firebase');
 
+// In-memory cache for questions during auto-submission (TTL: 10 minutes)
+const paperQuestionsCache = new Map();
+
+async function getCachedQuestions(paperId) {
+  if (!paperId) return [];
+  const cached = paperQuestionsCache.get(paperId);
+  if (cached && (Date.now() - cached.timestamp < 10 * 60 * 1000)) {
+    return cached.questions;
+  }
+  const qSnap = await db.collection('questions').where('paperId', '==', paperId).get();
+  const list = [];
+  qSnap.forEach(qDoc => {
+    list.push({ id: qDoc.id, ...qDoc.data() });
+  });
+  paperQuestionsCache.set(paperId, { questions: list, timestamp: Date.now() });
+  return list;
+}
+
 /**
  * Periodically checks active exam sessions and marks expired sessions as submitted.
  * Also runs an automated self-healing worker to ensure students are never locked out.
  */
-function startSweepService(intervalMs = 30000) {
-  // 1. Session expiration sweep
+function startSweepService(intervalMs = 180000) {
+  // 1. Session expiration sweep (runs every 3 minutes)
   setInterval(async () => {
     try {
       if (!db) return;
@@ -46,15 +64,14 @@ function startSweepService(intervalMs = 30000) {
 
           try {
             const paperId = attempt.paperId;
-            const qSnap = await db.collection('questions').where('paperId', '==', paperId).get();
+            const qList = await getCachedQuestions(paperId);
             const studentAnswers = attempt.answers || {};
-            totalQuestions = qSnap.size;
+            totalQuestions = qList.length;
 
-            qSnap.forEach(qDoc => {
-              const q = qDoc.data();
+            qList.forEach(q => {
               const qMarks = Number(q.marks) > 0 ? Number(q.marks) : 1;
               totalMarks += qMarks;
-              const ans = studentAnswers[qDoc.id];
+              const ans = studentAnswers[q.id];
               if (ans !== undefined && ans === q.correctOptionIndex) {
                 score += qMarks;
               }
@@ -151,7 +168,7 @@ function startSweepService(intervalMs = 30000) {
     } catch (healErr) {
       console.warn('⚠️ [Auto-Healer] Warning in self-healing worker:', healErr.message);
     }
-  }, 120000); // Every 2 minutes
+  }, 600000); // Throttled to every 10 minutes to prevent background read depletion
 }
 
 module.exports = {

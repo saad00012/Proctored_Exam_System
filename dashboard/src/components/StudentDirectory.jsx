@@ -1,10 +1,27 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 
 function StudentDirectory() {
-  const { students, attempts, papers, questions, user, role } = useApp();
+  const {
+    students = [],
+    attempts = [],
+    papers = [],
+    questions = [],
+    user,
+    role,
+    loadUsersOnDemand,
+    isUsersLoading,
+    hasUsersLoaded
+  } = useApp();
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
+
+  // On-demand load student profiles on mount if not yet cached in AppContext
+  useEffect(() => {
+    if (!hasUsersLoaded && !isUsersLoading && students.length === 0 && loadUsersOnDemand) {
+      loadUsersOnDemand();
+    }
+  }, [hasUsersLoaded, isUsersLoading, students.length, loadUsersOnDemand]);
 
   const paperMap = useMemo(() => {
     const map = new Map();
@@ -106,16 +123,26 @@ function StudentDirectory() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', textAlign: 'left' }}>
-      <div>
-        <h2 className="gradient-text" style={{ fontSize: '2rem', marginBottom: '0.5rem' }}>Student Directory</h2>
-        <p style={{ color: 'var(--text-secondary)' }}>
-          Review student registrations, academic exam attempt metrics, and cumulative proctoring histories.
-          {!isSuperAdmin && user?.department && (
-            <span style={{ marginLeft: '0.5rem', color: 'var(--primary)', fontWeight: 600 }}>
-              — Showing: {user.departments && user.departments.length > 1 ? user.departments.join(', ') : user.department}
-            </span>
-          )}
-        </p>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+        <div>
+          <h2 className="gradient-text" style={{ fontSize: '2rem', marginBottom: '0.5rem' }}>Student Directory</h2>
+          <p style={{ color: 'var(--text-secondary)', margin: 0 }}>
+            Review student registrations, academic exam attempt metrics, and cumulative proctoring histories.
+            {!isSuperAdmin && user?.department && (
+              <span style={{ marginLeft: '0.5rem', color: 'var(--primary)', fontWeight: 600 }}>
+                — Showing: {user.departments && user.departments.length > 1 ? user.departments.join(', ') : user.department}
+              </span>
+            )}
+          </p>
+        </div>
+        <button
+          className="btn btn-secondary"
+          onClick={() => loadUsersOnDemand && loadUsersOnDemand(true)}
+          disabled={isUsersLoading}
+          title="Refresh student directory"
+        >
+          {isUsersLoading ? '⏳ Refreshing...' : '🔄 Refresh Directory'}
+        </button>
       </div>
 
       <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', marginBottom: '0.5rem' }}>
@@ -129,7 +156,15 @@ function StudentDirectory() {
         />
       </div>
 
-      {filteredStudents.length === 0 ? (
+      {isUsersLoading && students.length === 0 ? (
+        <div className="glass-card" style={{ padding: '3.5rem 2rem', textAlign: 'center' }}>
+          <div style={{ fontSize: '2.5rem', marginBottom: '0.75rem' }}>⏳</div>
+          <div style={{ fontWeight: 600, fontSize: '1.1rem', color: 'var(--text-primary)' }}>Loading Student Directory...</div>
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.35rem' }}>
+            Retrieving student accounts on demand.
+          </p>
+        </div>
+      ) : filteredStudents.length === 0 ? (
         <div className="glass-card" style={{ padding: '3rem', textAlign: 'center' }}>
           <p style={{ color: 'var(--text-secondary)' }}>No registered students found.</p>
         </div>

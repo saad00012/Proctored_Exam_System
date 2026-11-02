@@ -4,6 +4,7 @@ import { db, auth } from '../firebase';
 import API_BASE_URL from '../config';
 import { useApp } from '../context/AppContext';
 import { parseApiResponse } from '../utils/api';
+import { trackDocumentReads } from '../utils/telemetry';
 
 
 // ── Compact ⋮ action menu for table rows ────────────────────────────────────
@@ -100,7 +101,16 @@ function ActionMenu({ actions }) {
 }
 
 function UserManagement({ user }) {
-  const { departments = [], students: contextStudents = [], teachers: contextTeachers = [], attempts: contextAttempts = [], refreshUsers } = useApp();
+  const {
+    departments = [],
+    students: contextStudents = [],
+    teachers: contextTeachers = [],
+    attempts: contextAttempts = [],
+    refreshUsers,
+    loadUsersOnDemand,
+    isUsersLoading,
+    hasUsersLoaded
+  } = useApp();
   const isSuperAdmin = user?.role === 'superadmin' || 
                        user?.role === 'admin' || 
                        user?.email?.toLowerCase().startsWith('admin') || 
@@ -132,18 +142,22 @@ function UserManagement({ user }) {
   };
 
   const handleToggleSuspend = async (targetUser) => {
+    const targetId = targetUser.uid || targetUser.id;
     const newSuspended = !targetUser.suspended;
     const action = newSuspended ? 'suspend' : 'unsuspend';
     if (!window.confirm(`Are you sure you want to ${action} ${targetUser.name || targetUser.email}?`)) return;
     setActionLoading(true);
     try {
       const token = await getAuthToken();
-      const res = await fetch(`${API_BASE_URL}/admin/users/${targetUser.uid || targetUser.id}/suspend`, {
+      const res = await fetch(`${API_BASE_URL}/admin/users/${targetId}/suspend`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ suspended: newSuspended })
       });
       await parseApiResponse(res);
+      // Optimistically update local state without burning reads
+      setStudents(prev => prev.map(s => ((s.uid === targetId || s.id === targetId) ? { ...s, suspended: newSuspended } : s)));
+      setTeachers(prev => prev.map(t => ((t.uid === targetId || t.id === targetId) ? { ...t, suspended: newSuspended } : t)));
       showToast(`${targetUser.name} has been ${action}ed successfully.`, newSuspended ? 'danger' : 'success');
     } catch (err) {
       showToast('Error: ' + err.message, 'danger');
@@ -153,18 +167,22 @@ function UserManagement({ user }) {
   };
 
   const handleToggleVerifyEmail = async (targetUser) => {
+    const targetId = targetUser.uid || targetUser.id;
     const newStatus = !targetUser.emailVerified;
     const action = newStatus ? 'verify' : 'unverify';
     if (!window.confirm(`Are you sure you want to mark email as ${newStatus ? 'VERIFIED' : 'UNVERIFIED'} for ${targetUser.name || targetUser.email}?\n\nThis will allow the student to log in without needing email link verification.`)) return;
     setActionLoading(true);
     try {
       const token = await getAuthToken();
-      const res = await fetch(`${API_BASE_URL}/admin/users/${targetUser.uid || targetUser.id}/verify-email`, {
+      const res = await fetch(`${API_BASE_URL}/admin/users/${targetId}/verify-email`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ emailVerified: newStatus })
       });
       await parseApiResponse(res);
+      // Optimistically update local state without burning reads
+      setStudents(prev => prev.map(s => ((s.uid === targetId || s.id === targetId) ? { ...s, emailVerified: newStatus } : s)));
+      setTeachers(prev => prev.map(t => ((t.uid === targetId || t.id === targetId) ? { ...t, emailVerified: newStatus } : t)));
       showToast(`${targetUser.name}'s email has been ${newStatus ? 'verified' : 'unverified'} successfully.`, 'success');
     } catch (err) {
       showToast('Error: ' + err.message, 'danger');
@@ -322,36 +340,30 @@ function UserManagement({ user }) {
     }
   }, [contextStudents, contextTeachers]);
 
-  const loadUsers = useCallback(async () => {
+  const loadUsers = useCallback(async (force = false) => {
     setLoading(true);
-    if (!db) {
-      setLoading(false);
-      return;
-    }
     try {
-      const [teachersSnap, studentsSnap] = await Promise.all([
-        getDocs(query(collection(db, 'users'), where('role', '==', 'teacher'))),
-        getDocs(query(collection(db, 'users'), where('role', '==', 'student')))
-      ]);
-      const tList = [];
-      teachersSnap.forEach((doc) => tList.push({ uid: doc.id, ...doc.data() }));
-      setTeachers(tList);
-
-      const sList = [];
-      studentsSnap.forEach((doc) => sList.push({ uid: doc.id, ...doc.data() }));
-      setStudents(sList);
+      if (loadUsersOnDemand) {
+        const res = await loadUsersOnDemand(force);
+        if (res) {
+          if (res.students) setStudents(res.students);
+          if (res.teachers) setTeachers(res.teachers);
+        }
+      } else if (refreshUsers) {
+        await refreshUsers();
+      }
     } catch (err) {
       console.error('Error fetching users in UserManagement:', err);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadUsersOnDemand, refreshUsers]);
 
   useEffect(() => {
-    if (contextStudents.length === 0 && contextTeachers.length === 0) {
-      loadUsers();
+    if (!hasUsersLoaded && !isUsersLoading && contextStudents.length === 0 && contextTeachers.length === 0) {
+      loadUsers(false);
     }
-  }, [contextStudents.length, contextTeachers.length, loadUsers]);
+  }, [hasUsersLoaded, isUsersLoading, contextStudents.length, contextTeachers.length, loadUsers]);
 
   const getStudentExamsCount = (uid) => {
     return contextAttempts.filter((a) => a.studentId === uid).length;
@@ -408,6 +420,7 @@ function UserManagement({ user }) {
       setNewPassword('');
       setNewPhone('');
       setNewDepts([departments[0] || 'Computer Science & Engineering']);
+      loadUsers(true);
     } catch (err) {
       console.error(err);
       showToast(err.message, 'danger');
@@ -458,6 +471,7 @@ function UserManagement({ user }) {
 
       showToast('User profile updated successfully!', 'success');
       setEditUser(null);
+      loadUsers(true);
     } catch (err) {
       console.error(err);
       showToast(err.message, 'danger');
@@ -535,7 +549,10 @@ function UserManagement({ user }) {
         throw new Error(data.error || 'Failed to delete user');
       }
 
+      const delId = deletingUser.uid || deletingUser.id;
       showToast(`User ${deletingUser.name} deleted successfully from database.`, 'success');
+      setStudents(prev => prev.filter(s => (s.uid || s.id) !== delId));
+      setTeachers(prev => prev.filter(t => (t.uid || t.id) !== delId));
       setDeletingUser(null);
     } catch (err) {
       console.error(err);
@@ -674,11 +691,11 @@ function UserManagement({ user }) {
         <div style={{ display: 'flex', gap: '0.5rem' }}>
           <button 
             className="btn btn-secondary" 
-            onClick={() => { loadUsers(); if (refreshUsers) refreshUsers(); }}
-            disabled={loading}
+            onClick={() => loadUsers(true)}
+            disabled={loading || isUsersLoading}
             title="Refresh user directory"
           >
-            {loading ? '⏳' : '🔄 Refresh'}
+            {loading || isUsersLoading ? '⏳ Refreshing...' : '🔄 Refresh'}
           </button>
           <button className="btn btn-primary" onClick={() => { setCreateRole(isSuperAdmin && activeTab === 'teachers' ? 'teacher' : 'student'); setShowCreateModal(true); }}>
             ➕ {isSuperAdmin ? 'Register User' : 'Register Student'}
@@ -835,8 +852,14 @@ function UserManagement({ user }) {
       </div>
 
       {/* Table view */}
-      {loading ? (
-        <p>Loading database directory...</p>
+      {(loading || isUsersLoading) && (teachers.length === 0 && students.length === 0) ? (
+        <div className="glass-card" style={{ padding: '3.5rem 2rem', textAlign: 'center' }}>
+          <div style={{ fontSize: '2.5rem', marginBottom: '0.75rem' }}>⏳</div>
+          <div style={{ fontWeight: 600, fontSize: '1.1rem', color: 'var(--text-primary)' }}>Loading User Directory...</div>
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.35rem' }}>
+            Retrieving registered students & faculty accounts on demand.
+          </p>
+        </div>
       ) : (
         <div className="glass-card" style={{ padding: 0, overflow: 'visible' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>

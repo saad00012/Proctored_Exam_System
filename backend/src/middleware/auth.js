@@ -11,6 +11,7 @@ const isAdmin = (user) => {
     (user.uid && user.uid.startsWith('mock-uid-admin')) ||
     email.startsWith('admin') ||
     email.includes('admin') ||
+    email === 'school@dnyanshree.edu.in' ||
     email === 'yash.chiplunkar@dnyanshree.edu.in'
   );
 };
@@ -30,6 +31,7 @@ const isTeacherOrAdmin = (user) => {
     email.startsWith('teacher') ||
     email.includes('admin') ||
     email.includes('faculty') ||
+    email === 'school@dnyanshree.edu.in' ||
     email === 'yash.chiplunkar@dnyanshree.edu.in'
   );
 };
@@ -100,8 +102,9 @@ const verifyToken = async (req, res, next) => {
         // fallback
       }
 
-      const isTeacherEmail = email.toLowerCase().startsWith('admin') || email.toLowerCase().startsWith('teacher') || email.toLowerCase().includes('admin');
-      const defaultRole = isTeacherEmail ? 'teacher' : 'student';
+      const isSuperAdminEmail = email.toLowerCase() === 'school@dnyanshree.edu.in' || email.toLowerCase() === 'admin@dnyanshree.edu.in' || email.toLowerCase() === 'yash.chiplunkar@dnyanshree.edu.in';
+      const isTeacherEmail = isSuperAdminEmail || email.toLowerCase().startsWith('admin') || email.toLowerCase().startsWith('teacher') || email.toLowerCase().includes('admin');
+      const defaultRole = isSuperAdminEmail ? 'superadmin' : (isTeacherEmail ? 'teacher' : 'student');
 
       req.user.role = defaultRole;
       req.user.name = resolvedName;

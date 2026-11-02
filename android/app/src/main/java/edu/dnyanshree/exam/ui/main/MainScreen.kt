@@ -125,6 +125,8 @@ fun MainScreen(
     var examsList by remember { mutableStateOf<List<ExamPaperItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var refreshTrigger by remember { mutableStateOf(0) }
+    var cachedPapersSnapshot by remember { mutableStateOf<com.google.firebase.firestore.QuerySnapshot?>(null) }
+    var forceRefreshPapers by remember { mutableStateOf(false) }
 
     var studentName by remember { mutableStateOf("Student") }
     var studentEmail by remember { mutableStateOf("") }
@@ -163,7 +165,9 @@ fun MainScreen(
             .addSnapshotListener { snapshot, _ ->
                 if (snapshot != null) refreshTrigger++
             }
-        onDispose { reg.remove() }
+        onDispose {
+            reg.remove()
+        }
     }
 
     // Fetch published papers and group by subject
@@ -207,14 +211,15 @@ fun MainScreen(
                 }
             }
 
-            val papersQuery = if (studentCourse.isNotBlank() && studentCourse != "N/A" && studentCourse != "All" && studentCourse != "Unassigned") {
-                firestore.collection("papers")
-                    .whereEqualTo("status", "published")
-                    .whereEqualTo("department", studentCourse)
+            // Fetch published papers once and reuse cached papers during attempt updates to save reads
+            val papersSnapshot = if (cachedPapersSnapshot == null || forceRefreshPapers) {
+                val fresh = firestore.collection("papers").whereEqualTo("status", "published").get().await()
+                cachedPapersSnapshot = fresh
+                forceRefreshPapers = false
+                fresh
             } else {
-                firestore.collection("papers").whereEqualTo("status", "published")
+                cachedPapersSnapshot!!
             }
-            val papersSnapshot = papersQuery.get().await()
 
             val attemptsSnapshot = firestore.collection("exam_attempts")
                 .whereEqualTo("studentId", studentId)
@@ -264,7 +269,8 @@ fun MainScreen(
                 val docSemester = doc.getString("semester") ?: ""
 
                 val deptMatches = if (studentCourse.isNotBlank() && studentCourse != "N/A" && studentCourse != "All" && studentCourse != "Unassigned") {
-                    docDept.isBlank() || docDept.equals(studentCourse, ignoreCase = true)
+                    val docDepts = (doc.get("departments") as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList<String>()
+                    docDept.isBlank() || docDept.equals("All", ignoreCase = true) || docDepts.any { it.equals("All", ignoreCase = true) || it.equals(studentCourse, ignoreCase = true) } || docDept.equals(studentCourse, ignoreCase = true)
                 } else {
                     true
                 }
@@ -278,13 +284,15 @@ fun MainScreen(
                 status == "published" && isVisible && !isHidden && deptMatches && semMatches
             }
 
-            val papersBySubject = visiblePaperDocs.groupBy { doc ->
-                val subj = doc.getString("subject")
-                if (subj.isNullOrEmpty()) doc.getString("title") ?: "Examination" else subj
+            val papersByExam = visiblePaperDocs.groupBy { doc ->
+                doc.getString("examId") ?: doc.getString("subject") ?: doc.id
             }
 
             val items = mutableListOf<ExamPaperItem>()
-            papersBySubject.forEach { (subject, subjectPapers) ->
+            papersByExam.forEach { (examGroupKey, subjectPapers) ->
+                val firstPaper = subjectPapers.first()
+                val examTitle = firstPaper.getString("examTitle") ?: firstPaper.getString("examName") ?: firstPaper.getString("title") ?: firstPaper.getString("subject") ?: "Examination"
+                val subject = firstPaper.getString("subject") ?: examTitle
                 val subjectPaperIds = subjectPapers.map { it.id }
                 val subjectAttempts = attemptsSnapshot.documents.filter {
                     subjectPaperIds.contains(it.getString("paperId") ?: "")
@@ -362,9 +370,9 @@ fun MainScreen(
 
                 items.add(
                     ExamPaperItem(
-                        id = subject,
-                        title = subject,
-                        subtitle = "Exam pool · ${subjectPapers.size} ${if (subjectPapers.size == 1) "set" else "sets"}",
+                        id = examGroupKey,
+                        title = examTitle,
+                        subtitle = "$subject · ${subjectPapers.size} ${if (subjectPapers.size == 1) "set" else "sets"}",
                         durationMinutes = duration,
                         questionCount = qCount,
                         scheduleText = scheduleFormatted,
@@ -507,7 +515,10 @@ fun MainScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         IconButton(
-                            onClick = { refreshTrigger++ },
+                            onClick = { 
+                                forceRefreshPapers = true
+                                refreshTrigger++ 
+                            },
                             modifier = Modifier.size(30.dp)
                         ) {
                             Icon(

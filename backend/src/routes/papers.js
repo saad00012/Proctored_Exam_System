@@ -9,16 +9,33 @@ router.get('/papers', verifyToken, async (req, res) => {
     let papersList = [];
     if (db) {
       let queryRef = db.collection('papers').where('status', '==', 'published');
-      
-      // Multi-tenancy filter
-      if (req.user.role === 'student' || req.user.role === 'teacher') {
-        if (req.user.department && req.user.department !== 'All') {
-           queryRef = queryRef.where('department', '==', req.user.department);
-        }
-      }
-
       const snap = await queryRef.get();
-      snap.forEach(doc => papersList.push({ id: doc.id, ...doc.data() }));
+      snap.forEach(doc => {
+        const data = doc.data();
+        if (req.user.role === 'student') {
+          const studentDept = req.user.department || '';
+          const paperDepts = Array.isArray(data.departments) && data.departments.length > 0
+            ? data.departments
+            : (data.department ? [data.department] : ['All']);
+
+          const deptMatches = studentDept === 'All' ||
+                              data.department === 'All' ||
+                              paperDepts.includes('All') ||
+                              paperDepts.some(d => d.trim().toLowerCase() === studentDept.trim().toLowerCase()) ||
+                              (data.department && data.department.trim().toLowerCase() === studentDept.trim().toLowerCase());
+          if (!deptMatches) return;
+        } else if (req.user.role === 'teacher') {
+          if (req.user.department && req.user.department !== 'All') {
+            const teacherDept = req.user.department;
+            const paperDepts = Array.isArray(data.departments) && data.departments.length > 0
+              ? data.departments
+              : (data.department ? [data.department] : ['All']);
+            const matches = data.department === teacherDept || paperDepts.includes(teacherDept) || data.createdById === req.user.uid;
+            if (!matches) return;
+          }
+        }
+        papersList.push({ id: doc.id, ...data });
+      });
     }
 
 const parseScheduleDate = (dateStr) => {

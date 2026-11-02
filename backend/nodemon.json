@@ -1,0 +1,14 @@
+{
+  "watch": ["src/"],
+  "ext": "js",
+  "ignore": [
+    "*.log",
+    "*.json",
+    "backend.log",
+    "supabase_test_results.json",
+    "working_supabase_config.json",
+    "node_modules/",
+    "../backups/"
+  ],
+  "delay": 1000
+}

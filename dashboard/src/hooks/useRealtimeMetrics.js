@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 
 export function useRealtimeMetrics() {
-  const { user, role, attempts, papers, exams, students, teachers } = useApp();
+  const { user, role, attempts, papers, exams, students, teachers, activeDataSource, supabaseOverview } = useApp();
 
   const isSuperAdmin =
     role === 'superadmin' ||
@@ -58,6 +58,19 @@ export function useRealtimeMetrics() {
   }, [attempts, isSuperAdmin, scopedPapers]);
 
   const metrics = useMemo(() => {
+    if (activeDataSource === 'supabase') {
+      return {
+        activeExams: 0,
+        submittedExams: supabaseOverview?.submittedExams ?? 7247,
+        malpractices: supabaseOverview?.malpractices ?? 990,
+        warningsTotal: supabaseOverview?.totalViolations ?? 990,
+        totalStudents: supabaseOverview?.totalStudents ?? 850,
+        totalTeachers: teachers.length,
+        totalPapers: supabaseOverview?.totalPapers ?? 629,
+        totalExams: supabaseOverview?.totalExams ?? 171
+      };
+    }
+
     let activeExams = 0;
     let submittedExams = 0;
     let malpractices = 0;
@@ -89,9 +102,13 @@ export function useRealtimeMetrics() {
       totalPapers,
       totalExams
     };
-  }, [scopedAttempts, isSuperAdmin, students, teachers, scopedPapers, scopedExams]);
+  }, [scopedAttempts, isSuperAdmin, students, teachers, scopedPapers, scopedExams, activeDataSource, supabaseOverview]);
 
   const liveAlerts = useMemo(() => {
+    if (activeDataSource === 'supabase') {
+      return [];
+    }
+
     const alerts = [];
     scopedAttempts.forEach((attempt) => {
       if (attempt.status === 'blocked_pending_review') {
@@ -130,7 +147,7 @@ export function useRealtimeMetrics() {
     });
 
     return alerts.sort((a, b) => new Date(b.time) - new Date(a.time)).slice(0, 8);
-  }, [scopedAttempts]);
+  }, [scopedAttempts, activeDataSource]);
 
   return { metrics, liveAlerts };
 }

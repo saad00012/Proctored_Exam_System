@@ -3,6 +3,7 @@ import { collection, onSnapshot, addDoc, deleteDoc, doc, query, where } from 'fi
 import { db } from '../firebase';
 import { useApp } from '../context/AppContext';
 import API_BASE_URL from '../config';
+import { trackDocumentReads } from '../utils/telemetry';
 
 function QuestionBank({ onImportQuestion }) {
   const { user, role, departments = [] } = useApp();
@@ -30,6 +31,10 @@ function QuestionBank({ onImportQuestion }) {
   useEffect(() => {
     const q = collection(db, 'question_bank');
     const unsubscribe = onSnapshot(q, (snapshot) => {
+      const readCount = snapshot.docChanges().length > 0 ? snapshot.docChanges().length : snapshot.size;
+      if (readCount > 0) {
+        trackDocumentReads(readCount, 'questionbank');
+      }
       const list = [];
       snapshot.forEach((doc) => {
         list.push({ id: doc.id, ...doc.data() });

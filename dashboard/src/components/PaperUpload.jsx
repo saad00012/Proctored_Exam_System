@@ -135,6 +135,7 @@ function PaperUpload({ user }) {
   const [examName, setExamName] = useState('');
   const [examSubject, setExamSubject] = useState('');
   const [examDepartment, setExamDepartment] = useState(user?.department || 'Computer Science & Engineering');
+  const [examDepartments, setExamDepartments] = useState([user?.department || 'Computer Science & Engineering']);
   const [examSemester, setExamSemester] = useState('Semester 7');
   const [examDuration, setExamDuration] = useState('');
   const [examScheduleStart, setExamScheduleStart] = useState('');
@@ -145,6 +146,7 @@ function PaperUpload({ user }) {
   const [editExamName, setEditExamName] = useState('');
   const [editExamSubject, setEditExamSubject] = useState('');
   const [editExamDepartment, setEditExamDepartment] = useState('');
+  const [editExamDepartments, setEditExamDepartments] = useState([]);
   const [editExamSemester, setEditExamSemester] = useState('Semester 7');
   const [editExamDuration, setEditExamDuration] = useState('');
   const [editExamScheduleStart, setEditExamScheduleStart] = useState('');
@@ -210,36 +212,14 @@ function PaperUpload({ user }) {
   // Sync papers from Firestore
   useEffect(() => {
     if (contextPapers.length > 0) { setPapers(contextPapers); return; }
-    getDocs(collection(db, 'papers')).then(snap => { const pList = []; snap.forEach(d => pList.push({ id: d.id, ...d.data() })); setPapers(pList); }).catch(console.error); return () => {};
-    return;
-    const unsubscribe = onSnapshot(collection(db, 'papers'), (snapshot) => {
-      const papersList = [];
-      snapshot.forEach((doc) => {
-        papersList.push({ id: doc.id, ...doc.data() });
-      });
-      setPapers(papersList);
-    }, (error) => {
-      console.error("Error syncing papers in PaperUpload.jsx:", error);
-    });
-
-    return () => unsubscribe();
-  }, []);
+    getDocs(collection(db, 'papers')).then(snap => { const pList = []; snap.forEach(d => pList.push({ id: d.id, ...d.data() })); setPapers(pList); }).catch(console.error);
+  }, [contextPapers]);
 
   // Sync exams from Firestore
   useEffect(() => {
     if (contextExams.length > 0) { setExams(contextExams); return; }
-    getDocs(collection(db, 'exams')).then(snap => { const eList = []; snap.forEach(d => eList.push({ id: d.id, ...d.data() })); setExams(eList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))); }).catch(console.error); return () => {};
-    const unsubscribe = onSnapshot(collection(db, 'exams'), (snapshot) => {
-      const examsList = [];
-      snapshot.forEach((doc) => {
-        examsList.push({ id: doc.id, ...doc.data() });
-      });
-      setExams(examsList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)));
-    }, (error) => {
-      console.error("Error syncing exams in PaperUpload.jsx:", error);
-    });
-    return () => unsubscribe();
-  }, []);
+    getDocs(collection(db, 'exams')).then(snap => { const eList = []; snap.forEach(d => eList.push({ id: d.id, ...d.data() })); setExams(eList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))); }).catch(console.error);
+  }, [contextExams]);
 
   // Sync questions for selected paper
   useEffect(() => {
@@ -1082,7 +1062,8 @@ function PaperUpload({ user }) {
       await addDoc(collection(db, 'exams'), {
         name: examName,
         subject: examSubject,
-        department: examDepartment,
+        department: (examDepartments.includes('All') ? 'All' : (examDepartments[0] || examDepartment)),
+        departments: examDepartments.length > 0 ? examDepartments : [examDepartment],
         semester: examSemester,
         passingPercentage: passPct,
         ...(examDuration && { durationMinutes: parseInt(examDuration) }),
@@ -1121,7 +1102,8 @@ function PaperUpload({ user }) {
         title: newSetTitle.trim(),
         examId: examId,
         subject: exam.subject,
-        department: exam.department,
+        department: exam.department || 'All',
+        departments: exam.departments || (exam.department ? [exam.department] : ['All']),
         semester: exam.semester || 'Semester 7',
         passingPercentage: Number(exam.passingPercentage) > 0 ? Number(exam.passingPercentage) : 40,
         ...(exam.durationMinutes && { durationMinutes: exam.durationMinutes }),
@@ -1176,7 +1158,8 @@ function PaperUpload({ user }) {
       const updatedExamData = {
         name: editExamName,
         subject: editExamSubject,
-        department: editExamDepartment,
+        department: (editExamDepartments.includes('All') ? 'All' : (editExamDepartments[0] || editExamDepartment)),
+        departments: editExamDepartments.length > 0 ? editExamDepartments : [editExamDepartment],
         semester: editExamSemester,
         passingPercentage: passPct,
         ...(editExamDuration ? { durationMinutes: parseInt(editExamDuration) } : { durationMinutes: null }),
@@ -1190,7 +1173,8 @@ function PaperUpload({ user }) {
       await Promise.all(examPapers.map(paper =>
         updateDoc(doc(db, 'papers', paper.id), {
           subject: editExamSubject,
-          department: editExamDepartment,
+          department: (editExamDepartments.includes('All') ? 'All' : (editExamDepartments[0] || editExamDepartment)),
+          departments: editExamDepartments.length > 0 ? editExamDepartments : [editExamDepartment],
           semester: editExamSemester,
           passingPercentage: passPct,
           ...(editExamDuration ? { durationMinutes: parseInt(editExamDuration) } : { durationMinutes: null }),
@@ -1427,6 +1411,7 @@ function PaperUpload({ user }) {
                       <option key={d} value={d}>{d}</option>
                     ))}
                   </select>
+
                   <select className="input-field" value={examSemester} onChange={e => setExamSemester(e.target.value)} style={{ flex: 1, minWidth: '150px' }} required disabled={loading}>
                     <option value="Semester 1">Semester 1</option>
                     <option value="Semester 2">Semester 2</option>
@@ -1437,6 +1422,80 @@ function PaperUpload({ user }) {
                     <option value="Semester 7">Semester 7</option>
                     <option value="Semester 8">Semester 8</option>
                   </select>
+                </div>
+
+                {/* Multi-Branch Selector for Common Subjects */}
+                <div style={{ marginBottom: '1rem', background: 'rgba(255,255,255,0.03)', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      🏛️ Target Branches (Select all applicable for Common Subjects like Maths / UHV):
+                    </span>
+                    <div style={{ display: 'flex', gap: '0.5rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem', background: examDepartments.includes('All') ? 'var(--primary, #6366f1)' : 'transparent', color: examDepartments.includes('All') ? '#fff' : 'inherit' }}
+                        onClick={() => {
+                          setExamDepartments(['All']);
+                          setExamDepartment('All');
+                        }}
+                      >
+                        🌐 All Branches
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }}
+                        onClick={() => {
+                          const userDept = user?.department || departments[0] || 'Computer Science & Engineering';
+                          setExamDepartments([userDept]);
+                          setExamDepartment(userDept);
+                        }}
+                      >
+                        🎯 Only My Dept
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                    {departments.map(d => {
+                      const isSelected = examDepartments.includes('All') || examDepartments.includes(d);
+                      return (
+                        <label
+                          key={d}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.35rem',
+                            fontSize: '0.75rem',
+                            padding: '0.25rem 0.6rem',
+                            borderRadius: '6px',
+                            cursor: 'pointer',
+                            background: isSelected ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255,255,255,0.04)',
+                            border: `1px solid ${isSelected ? 'rgba(99, 102, 241, 0.5)' : 'rgba(255,255,255,0.1)'}`,
+                            color: isSelected ? '#a5b4fc' : 'var(--text-secondary)'
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            disabled={examDepartments.includes('All')}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                const next = [...examDepartments.filter(x => x !== 'All'), d];
+                                setExamDepartments(next);
+                                setExamDepartment(next[0] || 'All');
+                              } else {
+                                const next = examDepartments.filter(x => x !== d && x !== 'All');
+                                setExamDepartments(next.length > 0 ? next : [departments[0]]);
+                                setExamDepartment(next[0] || departments[0]);
+                              }
+                            }}
+                          />
+                          {d}
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 {examSubject && exams.some(ex =>
@@ -1628,6 +1687,7 @@ function PaperUpload({ user }) {
                             setEditExamName(exam.name);
                             setEditExamSubject(exam.subject);
                             setEditExamDepartment(exam.department);
+                            setEditExamDepartments(Array.isArray(exam.departments) && exam.departments.length > 0 ? exam.departments : [exam.department || 'All']);
                             setEditExamSemester(exam.semester || 'Semester 7');
                             setEditExamDuration(exam.durationMinutes || '');
                             setEditExamScheduleStart(exam.scheduleStart || '');
@@ -1674,6 +1734,7 @@ function PaperUpload({ user }) {
                           </span>
                         </div>
                       </div>
+
                       <div className="flex-row" style={{ gap: '0.5rem' }}>
                         <button className="btn btn-secondary" style={{ fontSize: '0.78rem', padding: '0.4rem 0.8rem' }} onClick={() => { navigator.clipboard.writeText(exam.examOtp || ''); alert(`Room OTP ${exam.examOtp} copied!`); }}>
                           📋 Copy OTP
@@ -1699,6 +1760,7 @@ function PaperUpload({ user }) {
                             <option key={d} value={d}>{d}</option>
                           ))}
                         </select>
+      
                         <select className="input-field" value={editExamSemester} onChange={e => setEditExamSemester(e.target.value)} style={{ flex: 1, minWidth: '140px' }} required disabled={loading}>
                           <option value="Semester 1">Semester 1</option>
                           <option value="Semester 2">Semester 2</option>
@@ -1709,6 +1771,80 @@ function PaperUpload({ user }) {
                           <option value="Semester 7">Semester 7</option>
                           <option value="Semester 8">Semester 8</option>
                         </select>
+                      </div>
+
+                      {/* Multi-Branch Selector for Common Subjects */}
+                      <div style={{ marginBottom: '1rem', background: 'rgba(255,255,255,0.03)', padding: '0.75rem 1rem', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                          <span style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            🏛️ Target Branches (Select all applicable for Common Subjects like Maths / UHV):
+                          </span>
+                          <div style={{ display: 'flex', gap: '0.5rem' }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem', background: editExamDepartments.includes('All') ? 'var(--primary, #6366f1)' : 'transparent', color: editExamDepartments.includes('All') ? '#fff' : 'inherit' }}
+                              onClick={() => {
+                                setEditExamDepartments(['All']);
+                                setEditExamDepartment('All');
+                              }}
+                            >
+                              🌐 All Branches
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ fontSize: '0.72rem', padding: '0.2rem 0.5rem' }}
+                              onClick={() => {
+                                const userDept = user?.department || departments[0] || 'Computer Science & Engineering';
+                                setEditExamDepartments([userDept]);
+                                setEditExamDepartment(userDept);
+                              }}
+                            >
+                              🎯 Only My Dept
+                            </button>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                          {departments.map(d => {
+                            const isSelected = editExamDepartments.includes('All') || editExamDepartments.includes(d);
+                            return (
+                              <label
+                                key={d}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.35rem',
+                                  fontSize: '0.75rem',
+                                  padding: '0.25rem 0.6rem',
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                  background: isSelected ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255,255,255,0.04)',
+                                  border: `1px solid ${isSelected ? 'rgba(99, 102, 241, 0.5)' : 'rgba(255,255,255,0.1)'}`,
+                                  color: isSelected ? '#a5b4fc' : 'var(--text-secondary)'
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  disabled={editExamDepartments.includes('All')}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      const next = [...editExamDepartments.filter(x => x !== 'All'), d];
+                                      setEditExamDepartments(next);
+                                      setEditExamDepartment(next[0] || 'All');
+                                    } else {
+                                      const next = editExamDepartments.filter(x => x !== d && x !== 'All');
+                                      setEditExamDepartments(next.length > 0 ? next : [departments[0]]);
+                                      setEditExamDepartment(next[0] || departments[0]);
+                                    }
+                                  }}
+                                />
+                                {d}
+                              </label>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       {editExamSubject && exams.some(ex =>
@@ -1765,48 +1901,48 @@ function PaperUpload({ user }) {
                           const isPaperVisible = paper.status === 'published' && paper.isVisible !== false && !paper.isHidden;
                           return (
                             <div key={paper.id} style={{ display: 'flex', flexDirection: 'column' }}>
-                            <div className="flex-between" style={{ padding: '0.85rem 1rem', background: 'rgba(0,0,0,0.12)', borderRadius: '8px', border: '1px solid var(--border-color)', ...(duplicatingPaperId === paper.id ? { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 } : {}) }}>
-                              <div>
-                                <span style={{ fontWeight: 500, fontSize: '0.92rem' }}>Set {idx + 1}: {paper.title}</span>
-                                <span style={{ marginLeft: '0.75rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Created {formatCreatedDate(paper.createdAt)}</span>
+                              <div className="flex-between" style={{ padding: '0.85rem 1rem', background: 'rgba(0,0,0,0.12)', borderRadius: '8px', border: '1px solid var(--border-color)', ...(duplicatingPaperId === paper.id ? { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 } : {}) }}>
+                                <div>
+                                  <span style={{ fontWeight: 500, fontSize: '0.92rem' }}>Set {idx + 1}: {paper.title}</span>
+                                  <span style={{ marginLeft: '0.75rem', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>Created {formatCreatedDate(paper.createdAt)}</span>
+                                </div>
+                                <div className="flex-row" style={{ gap: '0.5rem', alignItems: 'center' }}>
+                                  <span className={`badge ${isPaperVisible ? 'badge-success' : 'badge-warning'}`} style={{ fontSize: '0.72rem', ...(isPaperVisible ? {} : { background: 'rgba(239, 68, 68, 0.15)', color: '#f87171' }) }}>
+                                    {isPaperVisible ? '👁️ Visible' : '🔒 Hidden'}
+                                  </span>
+                                  <button className="btn btn-secondary" style={{ padding: '0.3rem 0.75rem', fontSize: '0.78rem' }} onClick={() => setSelectedPaper(paper)}>
+                                    Open
+                                  </button>
+                                  <ActionMenu actions={[
+                                    {
+                                      icon: isPaperVisible ? '🔒' : '👁️',
+                                      label: isPaperVisible ? 'Hide from App' : 'Publish Set',
+                                      onClick: (e) => handleTogglePaperVisibility(paper, e),
+                                      disabled: loading
+                                    },
+                                    {
+                                      icon: '⧉',
+                                      label: 'Duplicate Set',
+                                      onClick: () => { setDuplicatingPaperId(paper.id); setDuplicatePaperTitle(paper.title + ' (Copy)'); }
+                                    },
+                                    'divider',
+                                    {
+                                      icon: '🗑️',
+                                      label: 'Delete Set',
+                                      onClick: (e) => handleDeletePaper(paper.id, e),
+                                      danger: true,
+                                      disabled: loading
+                                    }
+                                  ]} />
+                                </div>
                               </div>
-                              <div className="flex-row" style={{ gap: '0.5rem', alignItems: 'center' }}>
-                                <span className={`badge ${isPaperVisible ? 'badge-success' : 'badge-warning'}`} style={{ fontSize: '0.72rem', ...(isPaperVisible ? {} : { background: 'rgba(239, 68, 68, 0.15)', color: '#f87171' }) }}>
-                                  {isPaperVisible ? '👁️ Visible' : '🔒 Hidden'}
-                                </span>
-                                <button className="btn btn-secondary" style={{ padding: '0.3rem 0.75rem', fontSize: '0.78rem' }} onClick={() => setSelectedPaper(paper)}>
-                                  Open
-                                </button>
-                                <ActionMenu actions={[
-                                  {
-                                    icon: isPaperVisible ? '🔒' : '👁️',
-                                    label: isPaperVisible ? 'Hide from App' : 'Publish Set',
-                                    onClick: (e) => handleTogglePaperVisibility(paper, e),
-                                    disabled: loading
-                                  },
-                                  {
-                                    icon: '⧉',
-                                    label: 'Duplicate Set',
-                                    onClick: () => { setDuplicatingPaperId(paper.id); setDuplicatePaperTitle(paper.title + ' (Copy)'); }
-                                  },
-                                  'divider',
-                                  {
-                                    icon: '🗑️',
-                                    label: 'Delete Set',
-                                    onClick: (e) => handleDeletePaper(paper.id, e),
-                                    danger: true,
-                                    disabled: loading
-                                  }
-                                ]} />
-                              </div>
-                            </div>
-                            {duplicatingPaperId === paper.id && (
-                              <div className="flex-row" style={{ gap: '0.5rem', padding: '0.75rem 1rem', background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-color)', borderTop: 'none', borderBottomLeftRadius: '8px', borderBottomRightRadius: '8px' }}>
-                                <input type="text" className="input-field" value={duplicatePaperTitle} onChange={e => setDuplicatePaperTitle(e.target.value)} style={{ flex: 1, padding: '0.4rem 0.75rem', fontSize: '0.85rem' }} autoFocus />
-                                <button className="btn btn-primary" style={{ padding: '0.4rem 0.75rem', fontSize: '0.8rem' }} onClick={() => handleDuplicatePaper(paper)}>Confirm Duplicate</button>
-                                <button className="btn btn-secondary" style={{ padding: '0.4rem 0.75rem', fontSize: '0.8rem' }} onClick={() => setDuplicatingPaperId(null)}>Cancel</button>
-                              </div>
-                            )}
+                              {duplicatingPaperId === paper.id && (
+                                <div className="flex-row" style={{ gap: '0.5rem', padding: '0.75rem 1rem', background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-color)', borderTop: 'none', borderBottomLeftRadius: '8px', borderBottomRightRadius: '8px' }}>
+                                  <input type="text" className="input-field" value={duplicatePaperTitle} onChange={e => setDuplicatePaperTitle(e.target.value)} style={{ flex: 1, padding: '0.4rem 0.75rem', fontSize: '0.85rem' }} autoFocus />
+                                  <button className="btn btn-primary" style={{ padding: '0.4rem 0.75rem', fontSize: '0.8rem' }} onClick={() => handleDuplicatePaper(paper)}>Confirm Duplicate</button>
+                                  <button className="btn btn-secondary" style={{ padding: '0.4rem 0.75rem', fontSize: '0.8rem' }} onClick={() => setDuplicatingPaperId(null)}>Cancel</button>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -2119,7 +2255,7 @@ function PaperUpload({ user }) {
                           <button 
                             type="button"
                             className="btn btn-danger" 
-                            style={{ padding: '0.2rem 0.5rem', fontSize: '0.7rem' }}
+                            style={{ padding: '0.2rem 0.5rem', fontSize: '0.7rem' }} 
                             onClick={() => handleDeleteQuestion(q.id)}
                             disabled={loading}
                           >
@@ -2129,8 +2265,8 @@ function PaperUpload({ user }) {
                         <button 
                           type="button"
                           className="btn btn-secondary" 
-                          style={{ padding: '0.2rem 0.5rem', fontSize: '0.7rem' }}
-                          onClick={() => handleSaveToBank(q)}
+                          style={{ padding: '0.2rem 0.5rem', fontSize: '0.7rem' }} 
+                          onClick={() => handleSaveToBank(q)} 
                           disabled={loading}
                         >
                           💾 Save to Bank

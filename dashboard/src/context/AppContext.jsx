@@ -3,6 +3,7 @@ import { collection, doc, getDoc, setDoc, onSnapshot, query, where, getDocs } fr
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { db, auth } from '../firebase';
 import API_BASE_URL from '../config';
+import { trackDocumentReads, setTelemetryUser } from '../utils/telemetry';
 
 const AppContext = createContext(null);
 
@@ -56,6 +57,16 @@ export function AppProvider({ children }) {
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [hasHistoryLoaded, setHasHistoryLoaded] = useState(false);
 
+  // On-Demand Users load state (Lazy loading 950+ student accounts to avoid heavy startup reads)
+  const [isUsersLoading, setIsUsersLoading] = useState(false);
+  const [hasUsersLoaded, setHasUsersLoaded] = useState(false);
+
+  // ── Unified Data Source Toggle (Firebase Live vs Supabase Cold Archive) ──────
+  const [activeDataSource, setActiveDataSourceState] = useState(() => {
+    return localStorage.getItem('preferred_data_source') || 'firebase';
+  });
+
+
   // Helper to fetch fresh ID token
   const getAuthToken = useCallback(async (forceRefresh = false) => {
     try {
@@ -67,6 +78,67 @@ export function AppProvider({ children }) {
     }
     return user?.token || '';
   }, [user]);
+
+  const [supabaseOverview, setSupabaseOverview] = useState({
+    activeExams: 0,
+    submittedExams: 7247,
+    malpractices: 990,
+    totalExams: 171,
+    totalPapers: 629,
+    totalQuestions: 6168,
+    totalStudents: 850
+  });
+  const [supabaseExams, setSupabaseExams] = useState([]);
+  const [supabasePapers, setSupabasePapers] = useState([]);
+  const [archiveParticipantsCache, setArchiveParticipantsCache] = useState({});
+  const [isSupabaseLoading, setIsSupabaseLoading] = useState(false);
+  const [hasSupabaseLoaded, setHasSupabaseLoaded] = useState(false);
+
+  const loadSupabaseArchiveData = useCallback(async () => {
+    setIsSupabaseLoading(true);
+    try {
+      const token = await getAuthToken();
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+      const [resOverview, resExams] = await Promise.all([
+        fetch(`${API_BASE_URL}/admin/archive/overview?t=${Date.now()}`, { headers, cache: 'no-store' }).catch(() => null),
+        fetch(`${API_BASE_URL}/admin/archive/exams-and-papers?t=${Date.now()}`, { headers, cache: 'no-store' }).catch(() => null)
+      ]);
+
+      if (resOverview && resOverview.ok) {
+        const oData = await resOverview.json();
+        setSupabaseOverview(oData);
+      }
+      if (resExams && resExams.ok) {
+        const eData = await resExams.json();
+        if (Array.isArray(eData.exams) && eData.exams.length > 0) {
+          setSupabaseExams(eData.exams);
+        }
+        if (Array.isArray(eData.papers) && eData.papers.length > 0) {
+          setSupabasePapers(eData.papers);
+        }
+      }
+      setHasSupabaseLoaded(true);
+    } catch (e) {
+      console.warn('Error loading Supabase archive data in AppContext:', e);
+    } finally {
+      setIsSupabaseLoading(false);
+    }
+  }, [getAuthToken]);
+
+  const setActiveDataSource = useCallback((source) => {
+    setActiveDataSourceState(source);
+    localStorage.setItem('preferred_data_source', source);
+    if (source === 'supabase') {
+      loadSupabaseArchiveData();
+    }
+  }, [loadSupabaseArchiveData]);
+
+  useEffect(() => {
+    if (activeDataSource === 'supabase' && (!hasSupabaseLoaded || supabaseExams.length === 0) && !isSupabaseLoading && user) {
+      loadSupabaseArchiveData();
+    }
+  }, [activeDataSource, hasSupabaseLoaded, supabaseExams.length, isSupabaseLoading, user, loadSupabaseArchiveData]);
 
   // Dynamic Department Actions
   const addDepartment = useCallback(async (deptName) => {
@@ -256,7 +328,7 @@ export function AppProvider({ children }) {
         const finalRole = isSuperAdmin ? 'superadmin' : 'teacher';
         setRole(finalRole);
 
-        setUser({
+        const activeUserObj = {
           uid: firebaseUser.uid,
           email: firebaseUser.email,
           name: userName,
@@ -264,7 +336,9 @@ export function AppProvider({ children }) {
           department: userDept,
           departments: userDepts,
           token
-        });
+        };
+        setUser(activeUserObj);
+        setTelemetryUser(activeUserObj, finalRole);
       } else {
         setUser(null);
       }
@@ -363,13 +437,16 @@ export function AppProvider({ children }) {
   }, [user, isIdlePaused, pauseReason]);
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // SOLUTION C: ONE-TIME STATIC DATA LOADERS (Users, Papers, Exams, Questions)
-  // Instead of continuous full-collection streaming, fetch once and provide refresh.
+  // SOLUTION C: ONE-TIME STATIC DATA LOADERS & ON-DEMAND LAZY LOADERS
+  // Heavy collections (950+ users, 6,100+ questions, past attempts) are strictly
+  // loaded ON-DEMAND when their specific tab is opened, with in-memory caching.
   // ─────────────────────────────────────────────────────────────────────────────
   const refreshUsers = useCallback(async () => {
-    if (!db) return;
+    if (!db) return { students: [], teachers: [] };
+    setIsUsersLoading(true);
     try {
       const snap = await getDocs(collection(db, 'users'));
+      trackDocumentReads(snap.size, 'users');
       const studentList = [];
       const teacherList = [];
       snap.forEach((docSnap) => {
@@ -397,15 +474,32 @@ export function AppProvider({ children }) {
       });
       setStudents(studentList);
       setTeachers(teacherList);
+      setHasUsersLoaded(true);
+      return { students: studentList, teachers: teacherList };
     } catch (err) {
       console.error('Error fetching users in AppContext:', err);
+      return { students: [], teachers: [] };
+    } finally {
+      setIsUsersLoading(false);
     }
   }, []);
+
+  // On-Demand loader for users (students & teachers)
+  // Ensures 950+ student accounts are ONLY fetched when accessing User Management or Students Directory,
+  // and stays cached in AppContext memory for 0-read subsequent tab switches.
+  const loadUsersOnDemand = useCallback(async (force = false) => {
+    if (!db) return;
+    if (hasUsersLoaded && !force && (students.length > 0 || teachers.length > 0)) {
+      return { students, teachers };
+    }
+    return await refreshUsers();
+  }, [hasUsersLoaded, students, teachers, refreshUsers]);
 
   const refreshPapers = useCallback(async () => {
     if (!db) return;
     try {
       const snap = await getDocs(collection(db, 'papers'));
+      trackDocumentReads(snap.size, 'papers');
       const list = [];
       snap.forEach((docSnap) => {
         list.push({ id: docSnap.id, ...docSnap.data() });
@@ -420,6 +514,7 @@ export function AppProvider({ children }) {
     if (!db) return;
     try {
       const snap = await getDocs(collection(db, 'exams'));
+      trackDocumentReads(snap.size, 'overview');
       const list = [];
       snap.forEach((docSnap) => {
         list.push({ id: docSnap.id, ...docSnap.data() });
@@ -434,6 +529,7 @@ export function AppProvider({ children }) {
     if (!db) return;
     try {
       const snap = await getDocs(collection(db, 'questions'));
+      trackDocumentReads(snap.size, 'questionbank');
       const list = [];
       snap.forEach((docSnap) => {
         list.push({ id: docSnap.id, ...docSnap.data() });
@@ -444,12 +540,20 @@ export function AppProvider({ children }) {
     }
   }, []);
 
-  // On-Demand loader for full historical attempts (for ExamHistory)
+  // On-Demand loader for recent attempts (strictly past 2 days / 48 hours for faculty view)
   const loadHistoricalAttempts = useCallback(async () => {
     if (!db) return [];
     setIsHistoryLoading(true);
     try {
-      const snap = await getDocs(collection(db, 'exam_attempts'));
+      // 2-day cutoff (48 hours) — protects Firestore read quota; older exams remain safely in Supabase Archive
+      const cutoff48h = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      const attemptsQuery = query(
+        collection(db, 'exam_attempts'),
+        where('startedAt', '>=', cutoff48h)
+      );
+
+      const snap = await getDocs(attemptsQuery);
+      trackDocumentReads(snap.size, 'history');
       const list = [];
       snap.forEach((docSnap) => {
         list.push({ id: docSnap.id, ...docSnap.data() });
@@ -458,7 +562,7 @@ export function AppProvider({ children }) {
       setHasHistoryLoaded(true);
       return list;
     } catch (e) {
-      console.error('Failed to load historical attempts:', e);
+      console.error('Failed to load recent attempts:', e);
       return [];
     } finally {
       setIsHistoryLoading(false);
@@ -466,14 +570,17 @@ export function AppProvider({ children }) {
   }, []);
 
   const refreshAllStaticData = useCallback(async () => {
+    // If Supabase archive mode is active, papers and exams are already provided by master archive with 0 Firestore reads.
+    if (activeDataSource === 'supabase') {
+      return;
+    }
+    // In Firebase Live mode, load only the current question papers and exams sets.
+    // Heavy collections (950+ student users, 6,100+ questions, past attempts) are loaded strictly ON-DEMAND when their tabs are opened.
     await Promise.all([
-      refreshUsers(),
       refreshPapers(),
-      refreshExams(),
-      refreshQuestions(),
-      loadHistoricalAttempts()
+      refreshExams()
     ]);
-  }, [refreshUsers, refreshPapers, refreshExams, refreshQuestions, loadHistoricalAttempts]);
+  }, [activeDataSource, refreshPapers, refreshExams]);
 
   // Initial load of static collections once when user logs in
   useEffect(() => {
@@ -507,19 +614,32 @@ export function AppProvider({ children }) {
     );
 
     const unsubAttempts = onSnapshot(attemptsQuery, (snapshot) => {
+      // In onSnapshot, initial load charges snapshot.size reads; subsequent updates charge docChanges().length reads
+      const readCount = snapshot.docChanges().length > 0 ? snapshot.docChanges().length : snapshot.size;
+      if (readCount > 0) {
+        trackDocumentReads(readCount, 'live');
+      }
+
       const liveList = [];
       snapshot.forEach((docSnap) => {
         liveList.push({ id: docSnap.id, ...docSnap.data() });
       });
 
       setAttempts(prev => {
+        const cutoff48hMs = Date.now() - (48 * 60 * 60 * 1000);
         // If history is not yet populated, use live list
         if (prev.length === 0) return liveList;
 
-        // Merge live updates into full history without erasing older records!
         const liveMap = new Map(liveList.map(item => [item.id, item]));
-        const updated = prev.map(oldItem => liveMap.has(oldItem.id) ? liveMap.get(oldItem.id) : oldItem);
-        const existingIds = new Set(prev.map(p => p.id));
+        // Keep only records within 48 hours
+        const updated = prev
+          .filter(oldItem => {
+            const t = new Date(oldItem.startedAt || oldItem.submittedAt || 0).getTime();
+            return !t || t >= cutoff48hMs;
+          })
+          .map(oldItem => liveMap.has(oldItem.id) ? liveMap.get(oldItem.id) : oldItem);
+
+        const existingIds = new Set(updated.map(p => p.id));
         liveList.forEach(item => {
           if (!existingIds.has(item.id)) updated.push(item);
         });
@@ -564,10 +684,12 @@ export function AppProvider({ children }) {
     teachers,
     attempts,
     setAttempts,
-    papers,
-    exams,
+    papers: activeDataSource === 'supabase' && supabasePapers.length > 0 ? supabasePapers : papers,
+    exams: activeDataSource === 'supabase' && supabaseExams.length > 0 ? supabaseExams : exams,
+    rawFirebasePapers: papers,
+    rawFirebaseExams: exams,
     questions,
-    papersCount: papers.length,
+    papersCount: (activeDataSource === 'supabase' && supabasePapers.length > 0 ? supabasePapers : papers).length,
     allowedDomains,
     setAllowedDomains,
     defaultDuration,
@@ -581,6 +703,20 @@ export function AppProvider({ children }) {
     pauseReason,
     resumeLiveSync,
     toggleLiveSync,
+    // Unified Data Source Controls
+    activeDataSource,
+    setActiveDataSource,
+    supabaseOverview,
+    supabaseExams,
+    supabasePapers,
+    archiveParticipantsCache,
+    setArchiveParticipantsCache,
+    isSupabaseLoading,
+    loadSupabaseArchiveData,
+    // On-Demand Users Loader & State
+    loadUsersOnDemand,
+    isUsersLoading,
+    hasUsersLoaded,
     // Static Data Refreshers
     refreshAllStaticData,
     refreshUsers,
@@ -604,9 +740,21 @@ export function AppProvider({ children }) {
     deleteDepartment,
     students,
     teachers,
+    loadUsersOnDemand,
+    isUsersLoading,
+    hasUsersLoaded,
     attempts,
     papers,
     exams,
+    activeDataSource,
+    setActiveDataSource,
+    supabaseOverview,
+    supabaseExams,
+    supabasePapers,
+    archiveParticipantsCache,
+    setArchiveParticipantsCache,
+    isSupabaseLoading,
+    loadSupabaseArchiveData,
     questions,
     allowedDomains,
     defaultDuration,

@@ -72,5 +72,11 @@ service cloud.firestore {
       allow read: if hasRole('teacher') || hasRole('superadmin');
       allow write: if false; // Only written via Admin SDK/backend
     }
+
+    // Usage telemetry rules (daily read aggregations per faculty/tab)
+    match /usage_telemetry/{date} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated();
+    }
   }
 }

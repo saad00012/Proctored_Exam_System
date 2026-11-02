@@ -6,6 +6,9 @@ const { verifyToken } = require('../middleware/auth');
 // In-memory paper duration cache (TTL: 60s) to minimize Firestore reads under heavy load
 const paperDurationCache = new Map();
 
+// In-memory heartbeat throttle cache: avoids heavy Firestore transactions on routine 25s pings
+const heartbeatThrottleCache = new Map();
+
 // Deterministic pseudo-random number generator for consistent shuffling across app restarts
 function createSeededRandom(seedStr) {
   let h = 2166136261 >>> 0;
@@ -87,10 +90,21 @@ router.post('/start-exam', verifyToken, async (req, res) => {
 
     // Security Check: Ensure student matches paper department and semester
     if (req.user.role === 'student') {
-      if (req.user.department !== 'All' && paperDepartment !== req.user.department) {
-        return res.status(403).json({ error: 'Forbidden: This exam belongs to a different department.' });
+      const studentDept = req.user.department || '';
+      const paperDepts = Array.isArray(paperObj.departments) && paperObj.departments.length > 0
+        ? paperObj.departments
+        : (paperDepartment ? [paperDepartment] : ['All']);
+
+      const deptMatches = studentDept === 'All' ||
+                          paperDepartment === 'All' ||
+                          paperDepts.includes('All') ||
+                          paperDepts.some(d => d.trim().toLowerCase() === studentDept.trim().toLowerCase()) ||
+                          (paperDepartment && paperDepartment.trim().toLowerCase() === studentDept.trim().toLowerCase());
+
+      if (!deptMatches) {
+        return res.status(403).json({ error: `Forbidden: This exam belongs to ${paperDepts.join(', ')}, but you are in ${studentDept}.` });
       }
-      if (paperObj.semester && req.user.semester && String(paperObj.semester) !== String(req.user.semester)) {
+      if (paperObj.semester && req.user.semester && String(paperObj.semester) !== String(req.user.semester) && req.user.semester !== 'All') {
         return res.status(403).json({ error: `Forbidden: This exam is for Semester ${paperObj.semester}, but you are in Semester ${req.user.semester}.` });
       }
     }
@@ -582,6 +596,29 @@ router.post('/heartbeat', verifyToken, async (req, res) => {
 
     let returnStatus = 'started';
     let returnRemaining = 0;
+    const now = Date.now();
+
+    // Fast in-memory resolution for active students (bypasses heavy Firestore locks & read fees)
+    const cachedSession = heartbeatThrottleCache.get(attemptId);
+    if (cachedSession && cachedSession.status === 'started') {
+      const sessionElapsed = Math.round((now - cachedSession.startedAtMs) / 1000);
+      const currentLimit = cachedSession.overrideTimeSeconds > 0 ? cachedSession.overrideTimeSeconds : cachedSession.paperDuration;
+      const finalRemainingSeconds = Math.max(0, currentLimit - sessionElapsed);
+      const HEARTBEAT_GRACE_SECONDS = 300;
+
+      // Keep live telemetry in Node memory
+      cachedSession.lastHeartbeatAt = new Date().toISOString();
+      if (networkLatencyMs !== undefined) cachedSession.latencyMs = networkLatencyMs;
+      if (pendingSyncCount !== undefined) cachedSession.pendingSyncCount = pendingSyncCount;
+
+      // Throttle database commits: only write to Firestore every 3 minutes unless time has expired
+      if (finalRemainingSeconds > -HEARTBEAT_GRACE_SECONDS && (now - cachedSession.lastWriteAt < 180000)) {
+        return res.json({
+          status: 'started',
+          remainingTimeSeconds: finalRemainingSeconds
+        });
+      }
+    }
 
     await db.runTransaction(async (transaction) => {
       const attemptRef = db.collection('exam_attempts').doc(attemptId);
@@ -593,6 +630,7 @@ router.post('/heartbeat', verifyToken, async (req, res) => {
       if (attempt.status !== 'started') {
         returnStatus = attempt.status;
         returnRemaining = 0;
+        heartbeatThrottleCache.delete(attemptId);
         return;
       }
 
@@ -610,7 +648,6 @@ router.post('/heartbeat', verifyToken, async (req, res) => {
       }
 
       const startedAt = new Date(attempt.startedAt).getTime();
-      const now = Date.now();
       const sessionElapsed = Math.round((now - startedAt) / 1000);
       const currentLimit = attempt.overrideTimeSeconds > 0 ? attempt.overrideTimeSeconds : paperDuration;
       const finalRemainingSeconds = Math.max(0, currentLimit - sessionElapsed);
@@ -664,15 +701,23 @@ router.post('/heartbeat', verifyToken, async (req, res) => {
         });
         returnStatus = 'submitted';
         returnRemaining = 0;
+        heartbeatThrottleCache.delete(attemptId);
       } else {
         transaction.update(attemptRef, {
           ...telemetryUpdate,
-          startedAt: new Date().toISOString(),
+          startedAt: attempt.startedAt || new Date().toISOString(),
           elapsedTime: (attempt.elapsedTime || 0) + sessionElapsed,
           overrideTimeSeconds: Math.max(0, finalRemainingSeconds)
         });
         returnStatus = 'started';
         returnRemaining = Math.max(0, finalRemainingSeconds);
+        heartbeatThrottleCache.set(attemptId, {
+          status: 'started',
+          startedAtMs: startedAt,
+          paperDuration,
+          overrideTimeSeconds: attempt.overrideTimeSeconds || 0,
+          lastWriteAt: now
+        });
       }
     });
 
@@ -802,6 +847,8 @@ router.post('/auto-submit', verifyToken, async (req, res) => {
       passingPercentage
     });
 
+    heartbeatThrottleCache.delete(attemptId);
+
     res.json({
       message: 'Exam submitted successfully',
       sessionId: attemptId,
@@ -811,6 +858,8 @@ router.post('/auto-submit', verifyToken, async (req, res) => {
       totalQuestions: total,
       passingPercentage
     });
+
+    heartbeatThrottleCache.delete(attemptId);
   } catch (error) {
     console.error('Error in /auto-submit:', error);
     res.status(500).json({ error: 'Failed to submit exam: ' + error.message });

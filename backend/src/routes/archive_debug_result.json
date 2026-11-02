@@ -1,0 +1,46 @@
+{
+  "rawExams": 171,
+  "rawPapers": 629,
+  "rawAttempts": 7247,
+  "papersMappedToExam": 629,
+  "attemptsMatched": 6869,
+  "attemptsUnmatched": 378,
+  "examsWithParticipants": 126,
+  "sampleStats": [
+    {
+      "id": "021qRZh4vout7XzfBjjG",
+      "title": "Unit Test 2",
+      "subject": "1 Universal Human Values II ECE",
+      "participants": 63,
+      "submitted": 71
+    },
+    {
+      "id": "0jUjnjxRxAXemFCaC1ax",
+      "title": "Module 1 test",
+      "subject": "Environmental Impact Assessment",
+      "participants": 28,
+      "submitted": 29
+    },
+    {
+      "id": "12NbyPrxnNkywbx190pq",
+      "title": "Unit Test I",
+      "subject": "Deep Learning - Unit Test I",
+      "participants": 97,
+      "submitted": 106
+    },
+    {
+      "id": "16dT5coQphJLmiJ7bTMs",
+      "title": "Unit Test II",
+      "subject": "Blockchain Technology 1",
+      "participants": 102,
+      "submitted": 108
+    },
+    {
+      "id": "1BMgUygx8MtR4toJqwUd",
+      "title": "Infrastructure Engineering Test 1",
+      "subject": "Railway Engineering – Permanent Way, Track Components and Geometric Design",
+      "participants": 8,
+      "submitted": 8
+    }
+  ]
+}

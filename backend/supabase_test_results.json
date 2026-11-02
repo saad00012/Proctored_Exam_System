@@ -1,0 +1,68 @@
+[
+  {
+    "label": "Pooler eu-west-1 : 6543 (user: postgres.dhaihdoipjjtroudqfgu, pass: Diet@6797#sysadmin)",
+    "status": "FAILED",
+    "error": "password authentication failed for user \"postgres\"",
+    "code": "28P01"
+  },
+  {
+    "label": "Pooler eu-west-1 : 5432 (user: postgres.dhaihdoipjjtroudqfgu, pass: Diet@6797#sysadmin)",
+    "status": "FAILED",
+    "error": "password authentication failed for user \"postgres\"",
+    "code": "28P01"
+  },
+  {
+    "label": "Pooler ap-south-1 : 6543 (user: postgres.dhaihdoipjjtroudqfgu, pass: Diet@6797#sysadmin)",
+    "status": "FAILED",
+    "error": "(ENOTFOUND) tenant/user postgres.dhaihdoipjjtroudqfgu not found",
+    "code": "XX000"
+  },
+  {
+    "label": "Pooler ap-south-1 : 5432 (user: postgres.dhaihdoipjjtroudqfgu, pass: Diet@6797#sysadmin)",
+    "status": "FAILED",
+    "error": "(ENOTFOUND) tenant/user postgres.dhaihdoipjjtroudqfgu not found",
+    "code": "XX000"
+  },
+  {
+    "label": "Direct DB : 5432 (user: postgres, pass: Diet@6797#sysadmin)",
+    "status": "FAILED",
+    "error": "getaddrinfo ENOTFOUND db.dhaihdoipjjtroudqfgu.supabase.co",
+    "code": "ENOTFOUND"
+  },
+  {
+    "label": "Connection URI eu-west-1:6543 (URL encoded password)",
+    "status": "FAILED",
+    "error": "password authentication failed for user \"postgres\"",
+    "code": "28P01"
+  },
+  {
+    "label": "Connection URI ap-south-1:6543 (URL encoded password)",
+    "status": "FAILED",
+    "error": "(ENOTFOUND) tenant/user postgres.dhaihdoipjjtroudqfgu not found",
+    "code": "XX000"
+  },
+  {
+    "label": "Pooler eu-west-1 : 6543 (pass: Diet@6797)",
+    "status": "FAILED",
+    "error": "password authentication failed for user \"postgres\"",
+    "code": "28P01"
+  },
+  {
+    "label": "Pooler ap-south-1 : 6543 (pass: Diet@6797)",
+    "status": "FAILED",
+    "error": "(ENOTFOUND) tenant/user postgres.dhaihdoipjjtroudqfgu not found",
+    "code": "XX000"
+  },
+  {
+    "label": "Pooler eu-west-1 : 6543 (pass: Diet@12345)",
+    "status": "FAILED",
+    "error": "password authentication failed for user \"postgres\"",
+    "code": "28P01"
+  },
+  {
+    "label": "Pooler eu-west-1 : 6543 (pass: Diet@1234)",
+    "status": "FAILED",
+    "error": "password authentication failed for user \"postgres\"",
+    "code": "28P01"
+  }
+]

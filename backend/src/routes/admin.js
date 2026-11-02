@@ -798,6 +798,47 @@ router.post('/database/clear-attempts', verifyToken, async (req, res) => {
   }
 });
 
+// Clear All Violations Only - ADMIN ONLY
+router.post('/database/clear-violations', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: Only administrators can clear database entries.' });
+  }
+
+  try {
+    if (!db) return res.status(500).json({ error: 'Database not connected' });
+
+    let deletedViolations = 0;
+    const violationsSnap = await db.collection('violations').get();
+    const batches = [];
+    let currentBatch = db.batch();
+    let opCount = 0;
+
+    violationsSnap.forEach(doc => {
+      currentBatch.delete(doc.ref);
+      opCount++;
+      deletedViolations++;
+      if (opCount === 450) {
+        batches.push(currentBatch.commit());
+        currentBatch = db.batch();
+        opCount = 0;
+      }
+    });
+    if (opCount > 0) batches.push(currentBatch.commit());
+
+    await Promise.all(batches);
+
+    console.log(`[Admin DB] Cleared ${deletedViolations} violations.`);
+    res.json({
+      success: true,
+      message: `Database cleaned: Deleted ${deletedViolations} violation logs from Firebase.`,
+      deletedViolations
+    });
+  } catch (error) {
+    console.error('Error in /admin/database/clear-violations:', error);
+    res.status(500).json({ error: 'Failed to clear violations: ' + error.message });
+  }
+});
+
 // Clear All Question Papers & Sets - ADMIN ONLY
 router.post('/database/clear-papers', verifyToken, async (req, res) => {
   if (!isAdmin(req.user)) {
@@ -854,6 +895,155 @@ router.post('/database/clear-papers', verifyToken, async (req, res) => {
   } catch (error) {
     console.error('Error in /admin/database/clear-papers:', error);
     res.status(500).json({ error: 'Failed to clear papers: ' + error.message });
+  }
+});
+
+// Automated Weekly Archival & Pruning - SUPERADMIN ONLY
+const { runWeeklyBackupAndPrune } = require('../services/weeklyBackupService');
+router.post('/database/weekly-archive-and-prune', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const { retentionDays = 7, dryRun = false } = req.body;
+    const result = await runWeeklyBackupAndPrune({
+      retentionDays: parseInt(retentionDays) || 7,
+      dryRun: Boolean(dryRun),
+      triggeredBy: req.user?.email || 'SuperAdmin Manual Trigger'
+    });
+    res.json(result);
+  } catch (error) {
+    console.error('Weekly Archival Error:', error);
+    res.status(500).json({ error: 'Failed to complete weekly archival: ' + error.message });
+  }
+});
+
+// Incremental Backup of Today's Exam, Attempts, Papers & User Edits to Supabase - SUPERADMIN ONLY
+const { syncTodayLiveToSupabase } = require('../services/incrementalBackupService');
+router.post('/database/backup-today', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const summary = await syncTodayLiveToSupabase({
+      triggeredBy: req.user?.email || 'SuperAdmin Manual Trigger'
+    });
+    res.json({
+      success: true,
+      message: "Today's conducted exam, attempts, papers, questions, and user updates successfully backed up to Supabase!",
+      summary
+    });
+  } catch (error) {
+    console.error('Backup Today Error:', error);
+    let msg = error.message;
+    if (msg.includes('ECIRCUITBREAKER')) {
+      msg = 'Supabase connection pooler is in temporary security cooldown. Please wait 2-3 minutes and retry.';
+    } else if (msg.includes('password authentication failed')) {
+      msg = 'Supabase password authentication failed. Please check your Supabase DB password.';
+    }
+    res.status(500).json({ error: 'Failed to backup today data: ' + msg });
+  }
+});
+
+// Full Firebase Backup and Supabase Sync - SUPERADMIN ONLY
+const { performFullFirebaseBackupAndSupabaseSync } = require('../fullMigrationRunner');
+router.post('/database/backup-and-send-all', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const report = await performFullFirebaseBackupAndSupabaseSync();
+    res.json({
+      success: report.supabaseMigration?.status === 'SUCCESS',
+      message: 'Full Firebase backup created and sync executed.',
+      report
+    });
+  } catch (error) {
+    console.error('Backup & Send All Error:', error);
+    res.status(500).json({ error: 'Failed to complete full backup & send: ' + error.message });
+  }
+});
+
+// Backup and Prune Exam Data (Violations, Results, Attempts, Exams, Papers, Questions) - SUPERADMIN ONLY
+const { backupAndPruneExamData } = require('../services/backupAndPruneExamDataService');
+router.post('/database/backup-and-prune-exam-data', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const result = await backupAndPruneExamData({
+      triggeredBy: req.user?.email || 'SuperAdmin Dashboard Operator'
+    });
+    res.json(result);
+  } catch (error) {
+    console.error('Backup & Prune Exam Data Error:', error);
+    res.status(500).json({ error: 'Failed to complete backup and prune: ' + error.message });
+  }
+});
+
+// Preview Pruning of Old Question Papers (>5 days) - SUPERADMIN ONLY
+const { getOldPapersPreview, pruneOldPapers } = require('../services/pruneOldPapersService');
+router.get('/database/prune-old-papers-preview', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const days = parseInt(req.query.days) || 5;
+    const { preview } = await getOldPapersPreview({ days });
+    res.json(preview);
+  } catch (error) {
+    console.error('Old Papers Preview Error:', error);
+    res.status(500).json({ error: 'Failed to preview old papers: ' + error.message });
+  }
+});
+
+// Safely Remove Question Papers Older Than X Days - SUPERADMIN ONLY
+router.post('/database/prune-old-papers', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const days = parseInt(req.body?.days) || 5;
+    const result = await pruneOldPapers({
+      days,
+      triggeredBy: req.user?.email || 'SuperAdmin Operator'
+    });
+    res.json(result);
+  } catch (error) {
+    console.error('Prune Old Papers Error:', error);
+    res.status(500).json({ error: 'Failed to prune old papers: ' + error.message });
+  }
+});
+
+// Full System Mirror to Supabase (Users, Settings, Domains, Logs) - SUPERADMIN ONLY
+const { mirrorRemainingCollections } = require('../services/systemMirrorService');
+router.post('/database/system-mirror', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const summary = await mirrorRemainingCollections();
+    res.json({
+      success: true,
+      message: 'System mirror completed successfully.',
+      summary
+    });
+  } catch (error) {
+    console.error('System Mirror Error:', error);
+    let msg = error.message;
+    if (msg.includes('ECIRCUITBREAKER')) {
+      msg = 'Supabase connection pooler is in temporary security cooldown. Please wait 2-3 minutes and retry.';
+    } else if (msg.includes('password authentication failed')) {
+      msg = 'Supabase password authentication failed. Please check your Supabase DB password.';
+    }
+    res.status(500).json({ error: 'Failed to complete system mirror: ' + msg });
   }
 });
 
@@ -1119,6 +1309,32 @@ router.post('/maintenance', verifyToken, async (req, res) => {
         : '✅ System Maintenance Mode DEACTIVATED. System is open to all users.',
       maintenance: payload
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Real-Time Cloud Telemetry Route (Merges Client & Server Read Counters) ─
+router.get('/telemetry/daily-summary', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: Admin access required.' });
+  }
+
+  try {
+    const today = (req.query.date || new Date().toISOString().split('T')[0]).trim();
+    const docRef = db.collection('usage_telemetry').doc(today);
+    const snap = await docRef.get();
+
+    if (!snap.exists) {
+      return res.json({
+        date: today,
+        totalSystemReads: 0,
+        tabs: {},
+        users: {}
+      });
+    }
+
+    res.json(snap.data());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

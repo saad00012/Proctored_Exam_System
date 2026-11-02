@@ -1,3 +1,4 @@
+require('./loggerSetup');
 const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
@@ -11,8 +12,10 @@ const teacherRoutes = require('./routes/teacher');
 const adminRoutes = require('./routes/admin');
 const archiveRoutes = require('./routes/archive');
 const { startSweepService } = require('./services/sweepService');
+const { startWeeklyBackupService } = require('./services/weeklyBackupService');
 
 const app = express();
+app.set('etag', false); // Disable 304 caching for live dashboard updates
 const PORT = process.env.PORT || 5000;
 const rateLimit = require('express-rate-limit');
 
@@ -96,8 +99,11 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Internal Server Error' });
 });
 
-// Start Background Auto-Submit Sweep
-startSweepService(30000);
+// Start Background Auto-Submit Sweep (Throttled to 3 minutes to avoid burning Firestore read quotas)
+startSweepService(180000);
+
+// Start Automated Weekly Archival Service
+startWeeklyBackupService();
 
 // Start Server
 app.listen(PORT, () => {
