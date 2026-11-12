@@ -1,0 +1,7 @@
+{
+  "hasRedisUrl": false,
+  "redisUrlValue": null,
+  "hasRedissUrl": false,
+  "allRedisRelatedKeys": [],
+  "renderEnvVarsDetected": {}
+}

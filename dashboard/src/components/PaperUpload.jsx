@@ -89,7 +89,18 @@ function ActionMenu({ actions }) {
 }
 
 function PaperUpload({ user }) {
-  const { role, departments = [], getAuthToken, papers: contextPapers = [], exams: contextExams = [], refreshPapers, refreshExams } = useApp();
+  const {
+    role,
+    departments = [],
+    getAuthToken,
+    papers: contextPapers = [],
+    exams: contextExams = [],
+    setPapers: setContextPapers,
+    setExams: setContextExams,
+    refreshPapers,
+    refreshExams,
+    activeDataSource
+  } = useApp();
   const isSuperAdmin = role === 'superadmin' || role === 'admin' || user?.role === 'superadmin' || user?.role === 'admin' || user?.email?.toLowerCase().startsWith('admin');
 
   const formatScheduleDate = (dateStr) => {
@@ -104,7 +115,15 @@ function PaperUpload({ user }) {
     return isNaN(date.getTime()) ? 'N/A' : date.toLocaleDateString();
   };
 
-  const [papers, setPapers] = useState([]);
+  const [papers, setLocalPapers] = useState([]);
+  const setPapers = (updater) => {
+    setLocalPapers(prev => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (setContextPapers) setContextPapers(next);
+      return next;
+    });
+  };
+
   const [selectedPaper, setSelectedPaper] = useState(null);
   const [questions, setQuestions] = useState([]);
   const [showCreatePaper, setShowCreatePaper] = useState(false);
@@ -130,7 +149,14 @@ function PaperUpload({ user }) {
   const [superAdminTeacherFilter, setSuperAdminTeacherFilter] = useState('All');
 
   // Exam-level grouping state
-  const [exams, setExams] = useState([]);
+  const [exams, setLocalExams] = useState([]);
+  const setExams = (updater) => {
+    setLocalExams(prev => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (setContextExams) setContextExams(next);
+      return next;
+    });
+  };
   const [showCreateExam, setShowCreateExam] = useState(false);
   const [examName, setExamName] = useState('');
   const [examSubject, setExamSubject] = useState('');
@@ -209,23 +235,94 @@ function PaperUpload({ user }) {
     }
   };
 
-  // Sync papers from Firestore
+  // Initialize papers from context or fetch on mount if empty (preventing destructive clobber on local edits)
+  const hasInitializedPapers = useRef(false);
   useEffect(() => {
-    if (contextPapers.length > 0) { setPapers(contextPapers); return; }
-    getDocs(collection(db, 'papers')).then(snap => { const pList = []; snap.forEach(d => pList.push({ id: d.id, ...d.data() })); setPapers(pList); }).catch(console.error);
+    if (!hasInitializedPapers.current) {
+      if (contextPapers.length > 0) {
+        setLocalPapers(contextPapers);
+        hasInitializedPapers.current = true;
+      } else {
+        getDocs(collection(db, 'papers')).then(snap => {
+          const pList = [];
+          snap.forEach(d => pList.push({ id: d.id, ...d.data() }));
+          setPapers(pList);
+          hasInitializedPapers.current = true;
+        }).catch(console.error);
+      }
+    }
   }, [contextPapers]);
 
-  // Sync exams from Firestore
+  // Initialize exams from context or fetch on mount if empty (preventing destructive clobber on local edits)
+  const hasInitializedExams = useRef(false);
   useEffect(() => {
-    if (contextExams.length > 0) { setExams(contextExams); return; }
-    getDocs(collection(db, 'exams')).then(snap => { const eList = []; snap.forEach(d => eList.push({ id: d.id, ...d.data() })); setExams(eList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))); }).catch(console.error);
+    if (!hasInitializedExams.current) {
+      if (contextExams.length > 0) {
+        setLocalExams(contextExams);
+        hasInitializedExams.current = true;
+      } else {
+        getDocs(collection(db, 'exams')).then(snap => {
+          const eList = [];
+          snap.forEach(d => eList.push({ id: d.id, ...d.data() }));
+          setExams(eList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)));
+          hasInitializedExams.current = true;
+        }).catch(console.error);
+      }
+    }
   }, [contextExams]);
+
+  const [isRefreshingPapers, setIsRefreshingPapers] = useState(false);
+  const handleManualRefresh = async () => {
+    setIsRefreshingPapers(true);
+    try {
+      if (refreshExams) await refreshExams();
+      if (refreshPapers) await refreshPapers();
+      const [eSnap, pSnap] = await Promise.all([
+        getDocs(collection(db, 'exams')),
+        getDocs(collection(db, 'papers'))
+      ]);
+      const eList = [];
+      eSnap.forEach(d => eList.push({ id: d.id, ...d.data() }));
+      eList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      setExams(eList);
+
+      const pList = [];
+      pSnap.forEach(d => pList.push({ id: d.id, ...d.data() }));
+      setPapers(pList);
+    } catch (e) {
+      console.warn('Manual refresh failed:', e);
+    } finally {
+      setIsRefreshingPapers(false);
+    }
+  };
 
   // Sync questions for selected paper
   useEffect(() => {
     if (!selectedPaper) {
       setQuestions([]);
       return;
+    }
+
+    if (activeDataSource === 'supabase') {
+      // Fetch archived questions from backend Supabase route
+      let isSubscribed = true;
+      const fetchArchivedQuestions = async () => {
+        try {
+          const token = getAuthToken ? await getAuthToken() : (auth.currentUser ? await auth.currentUser.getIdToken() : '');
+          const headers = token ? { Authorization: `Bearer ${token}` } : {};
+          const res = await fetch(`${API_BASE_URL}/admin/archive/paper-questions/${selectedPaper.id}`, { headers });
+          if (res.ok) {
+            const data = await res.json();
+            if (isSubscribed && Array.isArray(data.questions)) {
+              setQuestions(data.questions);
+            }
+          }
+        } catch (err) {
+          console.error("Error fetching archived questions from Supabase:", err);
+        }
+      };
+      fetchArchivedQuestions();
+      return () => { isSubscribed = false; };
     }
 
     const q = query(collection(db, 'questions'), where('paperId', '==', selectedPaper.id));
@@ -241,7 +338,7 @@ function PaperUpload({ user }) {
     });
 
     return () => unsubscribe();
-  }, [selectedPaper]);
+  }, [selectedPaper, activeDataSource, getAuthToken]);
 
   // Track select changes to sync edit fields
   useEffect(() => {
@@ -334,7 +431,7 @@ function PaperUpload({ user }) {
     };
 
     try {
-      const examRef = await addDoc(collection(db, 'exams'), {
+      const examDocData = {
         name: paperSubject,
         subject: paperSubject,
         department: paperDepartment,
@@ -350,9 +447,13 @@ function PaperUpload({ user }) {
         createdById: user?.uid || null,
         createdBy: user?.name || user?.email || 'Teacher',
         createdByEmail: user?.email || null
-      });
+      };
+      const examRef = await addDoc(collection(db, 'exams'), examDocData);
       paperData.examId = examRef.id;
-      await addDoc(collection(db, 'papers'), paperData);
+      const paperRef = await addDoc(collection(db, 'papers'), paperData);
+      setExams(prev => [{ id: examRef.id, ...examDocData }, ...prev]);
+      setPapers(prev => [{ id: paperRef.id, ...paperData }, ...prev]);
+      setExpandedExams(prev => ({ ...prev, [examRef.id]: true }));
       setPaperTitle('');
       setPaperSubject('');
       setPaperDepartment(user?.department || 'Computer Science & Engineering');
@@ -366,6 +467,282 @@ function PaperUpload({ user }) {
     } finally {
       setLoading(false);
     }
+  };
+
+  // ── Download / Print Question Paper Function ──────────────────────────────
+  const handleDownloadPaper = (paper, paperQuestions) => {
+    if (!paper) return;
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) {
+      alert('Please allow popups to download or print the question paper.');
+      return;
+    }
+
+    const title = paper.title || 'Question Paper';
+    const subject = paper.subject || 'General Subject';
+    const dept = paper.department || 'Academic Department';
+    const duration = paper.durationMinutes ? `${paper.durationMinutes} Minutes` : '45 Minutes';
+    const totalMarks = (paperQuestions || []).reduce((sum, q) => sum + (Number(q.marks) > 0 ? Number(q.marks) : 1), 0);
+    const passPercentage = paper.passingPercentage || 40;
+
+    const questionsHtml = (paperQuestions || []).map((q, idx) => {
+      const qNum = idx + 1;
+      const marks = Number(q.marks) > 0 ? Number(q.marks) : 1;
+      const optLetters = ['A', 'B', 'C', 'D', 'E', 'F'];
+      const optionsHtml = (q.options || []).map((opt, oIdx) => `
+        <div class="option-item ${q.correctOptionIndex === oIdx ? 'correct-opt' : ''}">
+          <span class="opt-key">(${optLetters[oIdx] || oIdx + 1})</span>
+          <span class="opt-text">${opt.text || ''}</span>
+          ${opt.imageUrl ? `<img src="${opt.imageUrl}" class="opt-img" />` : ''}
+          ${q.correctOptionIndex === oIdx ? '<span class="ans-badge">✓ Correct</span>' : ''}
+        </div>
+      `).join('');
+
+      return `
+        <div class="question-block">
+          <div class="q-header">
+            <span class="q-number">Q${qNum}.</span>
+            <div class="q-text-wrap">
+              <span class="q-text">${q.questionText || ''}</span>
+              ${q.questionImageUrl ? `<img src="${q.questionImageUrl}" class="q-img" />` : ''}
+            </div>
+            <span class="q-marks">[${marks} Mark${marks > 1 ? 's' : ''}]</span>
+          </div>
+          <div class="options-grid">
+            ${optionsHtml}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    const htmlContent = `
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>${title} - ${subject} (${dept})</title>
+        <style>
+          @page { size: A4; margin: 15mm; }
+          body {
+            font-family: 'Segoe UI', Arial, sans-serif;
+            color: #111827;
+            background: #fff;
+            margin: 0;
+            padding: 20px;
+            font-size: 13px;
+            line-height: 1.45;
+          }
+          .inst-header {
+            text-align: center;
+            border-bottom: 2px solid #1f2937;
+            padding-bottom: 12px;
+            margin-bottom: 16px;
+          }
+          .inst-title {
+            font-size: 18px;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            color: #111827;
+          }
+          .inst-dept {
+            font-size: 13px;
+            font-weight: 600;
+            color: #4b5563;
+            margin-top: 2px;
+          }
+          .paper-meta-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+            font-size: 12px;
+          }
+          .paper-meta-table td {
+            padding: 4px 8px;
+            border: 1px solid #e5e7eb;
+          }
+          .meta-label {
+            font-weight: 700;
+            color: #374151;
+            background: #f9fafb;
+            width: 18%;
+          }
+          .meta-val {
+            color: #111827;
+          }
+          .instructions-box {
+            background: #f8fafc;
+            border: 1px dashed #94a3b8;
+            padding: 8px 12px;
+            font-size: 11px;
+            border-radius: 4px;
+            margin: 12px 0 20px 0;
+          }
+          .question-block {
+            margin-bottom: 16px;
+            padding-bottom: 12px;
+            border-bottom: 1px solid #f1f5f9;
+            page-break-inside: avoid;
+          }
+          .q-header {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            margin-bottom: 8px;
+          }
+          .q-number {
+            font-weight: 800;
+            font-size: 13px;
+            color: #1e293b;
+            min-width: 28px;
+          }
+          .q-text-wrap {
+            flex: 1;
+          }
+          .q-text {
+            font-weight: 600;
+            font-size: 13px;
+            color: #1e293b;
+          }
+          .q-marks {
+            font-size: 11px;
+            font-weight: 700;
+            color: #6366f1;
+            white-space: nowrap;
+          }
+          .q-img {
+            display: block;
+            max-width: 250px;
+            max-height: 140px;
+            margin-top: 8px;
+            border: 1px solid #cbd5e1;
+            border-radius: 4px;
+          }
+          .options-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px 16px;
+            margin-left: 32px;
+            margin-top: 6px;
+          }
+          .option-item {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 8px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 4px;
+            font-size: 12px;
+          }
+          .correct-opt {
+            background: #ecfdf5;
+            border-color: #a7f3d0;
+            font-weight: 600;
+          }
+          .ans-badge {
+            margin-left: auto;
+            font-size: 9px;
+            font-weight: 700;
+            background: #10b981;
+            color: #fff;
+            padding: 1px 5px;
+            border-radius: 3px;
+          }
+          .opt-key {
+            font-weight: 700;
+            color: #475569;
+          }
+          .opt-img {
+            max-height: 30px;
+            border-radius: 2px;
+          }
+          .no-print {
+            position: fixed;
+            top: 15px;
+            right: 15px;
+            display: flex;
+            gap: 10px;
+            z-index: 1000;
+          }
+          .btn-print {
+            background: #4f46e5;
+            color: #fff;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-weight: 600;
+            font-size: 13px;
+            cursor: pointer;
+            box-shadow: 0 4px 6px -1px rgba(79, 70, 229, 0.3);
+          }
+          .btn-close {
+            background: #e5e7eb;
+            color: #374151;
+            border: none;
+            padding: 8px 14px;
+            border-radius: 6px;
+            font-size: 13px;
+            cursor: pointer;
+          }
+          @media print {
+            .no-print { display: none !important; }
+            body { padding: 0 !important; }
+          }
+        </style>
+      </head>
+      <body>
+        <div class="no-print">
+          <button class="btn-print" onclick="window.print()">🖨️ Print / Save as PDF</button>
+          <button class="btn-close" onclick="window.close()">Close</button>
+        </div>
+
+        <div class="inst-header">
+          <div class="inst-title">Dnyanshree Institute of Engineering & Technology</div>
+          <div class="inst-dept">${dept}</div>
+          <div style="font-size: 12px; font-weight: 600; color: #6b7280; margin-top: 3px;">
+            Autonomous Examination System • Official Question Paper
+          </div>
+        </div>
+
+        <table class="paper-meta-table">
+          <tr>
+            <td class="meta-label">Course / Subject:</td>
+            <td class="meta-val"><strong>${subject}</strong></td>
+            <td class="meta-label">Paper Set:</td>
+            <td class="meta-val"><strong>${title}</strong></td>
+          </tr>
+          <tr>
+            <td class="meta-label">Department:</td>
+            <td class="meta-val">${dept}</td>
+            <td class="meta-label">Duration:</td>
+            <td class="meta-val">${duration}</td>
+          </tr>
+          <tr>
+            <td class="meta-label">Total Questions:</td>
+            <td class="meta-val">${(paperQuestions || []).length} Questions</td>
+            <td class="meta-label">Total Marks:</td>
+            <td class="meta-val"><strong>${totalMarks} Marks</strong> (Passing: ${passPercentage}%)</td>
+          </tr>
+        </table>
+
+        <div class="instructions-box">
+          <strong>General Instructions:</strong>
+          1. All questions are compulsory. 
+          2. Each question contains options (A, B, C, D) with exactly one correct option.
+          3. Rough work must not be done on the question sheet.
+        </div>
+
+        <div class="questions-container">
+          ${questionsHtml || '<p style="text-align:center; padding: 20px; color:#6b7280;">No questions found in this paper set.</p>'}
+        </div>
+      </body>
+      </html>
+    `;
+
+    printWindow.document.open();
+    printWindow.document.write(htmlContent);
+    printWindow.document.close();
   };
 
   const handlePublishPaper = async () => {
@@ -383,7 +760,8 @@ function PaperUpload({ user }) {
         isVisible: true,
         isHidden: false
       });
-      setSelectedPaper({ ...selectedPaper, status: 'published', isVisible: true, isHidden: false });
+      setSelectedPaper(prev => ({ ...prev, status: 'published', isVisible: true, isHidden: false }));
+      setPapers(prev => prev.map(p => p.id === selectedPaper.id ? { ...p, status: 'published', isVisible: true, isHidden: false } : p));
     } catch (err) {
       console.error("Failed to publish paper:", err);
       alert("Failed to publish: " + err.message);
@@ -418,8 +796,39 @@ function PaperUpload({ user }) {
           })
         ));
       }
+      setExams(prev => prev.map(ex => ex.id === exam.id ? { ...ex, status: nextStatus, isVisible: nextVisible, isHidden: !nextVisible } : ex));
+      setPapers(prev => prev.map(p => p.examId === exam.id ? { ...p, status: nextStatus, isVisible: nextVisible, isHidden: !nextVisible } : p));
     } catch (err) {
       console.error("Failed to toggle exam visibility:", err);
+      alert("Failed to toggle visibility: " + err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleTogglePaperVisibility = async (paper, e) => {
+    if (e && e.stopPropagation) e.stopPropagation();
+    if (!canModifyPaper(paper)) {
+      alert("Permission Denied: You can only change visibility for papers that you created.");
+      return;
+    }
+    const isCurrentlyPublished = paper.status === 'published' && paper.isVisible !== false && !paper.isHidden;
+    const nextStatus = isCurrentlyPublished ? 'draft' : 'published';
+    const nextVisible = !isCurrentlyPublished;
+
+    setLoading(true);
+    try {
+      await updateDoc(doc(db, 'papers', paper.id), {
+        status: nextStatus,
+        isVisible: nextVisible,
+        isHidden: !nextVisible
+      });
+      setPapers(prev => prev.map(p => p.id === paper.id ? { ...p, status: nextStatus, isVisible: nextVisible, isHidden: !nextVisible } : p));
+      if (selectedPaper && selectedPaper.id === paper.id) {
+        setSelectedPaper(prev => ({ ...prev, status: nextStatus, isVisible: nextVisible, isHidden: !nextVisible }));
+      }
+    } catch (err) {
+      console.error("Failed to toggle paper visibility:", err);
       alert("Failed to toggle visibility: " + err.message);
     } finally {
       setLoading(false);
@@ -456,6 +865,25 @@ function PaperUpload({ user }) {
           })
         ));
       }
+
+      setExams(prev => prev.map(ex => ex.id === exam.id ? {
+        ...ex,
+        isStarted: true,
+        examOtp: otp,
+        sessionStartedAt: new Date().toISOString(),
+        status: 'published',
+        isVisible: true,
+        isHidden: false
+      } : ex));
+      setPapers(prev => prev.map(p => p.examId === exam.id ? {
+        ...p,
+        isStarted: true,
+        examOtp: otp,
+        sessionStartedAt: new Date().toISOString(),
+        status: 'published',
+        isVisible: true,
+        isHidden: false
+      } : p));
 
       // 2. Dispatch FCM notification via backend (best-effort, non-blocking)
       try {
@@ -504,6 +932,16 @@ function PaperUpload({ user }) {
           })
         ));
       }
+      setExams(prev => prev.map(ex => ex.id === exam.id ? {
+        ...ex,
+        isStarted: false,
+        sessionEndedAt: new Date().toISOString()
+      } : ex));
+      setPapers(prev => prev.map(p => p.examId === exam.id ? {
+        ...p,
+        isStarted: false,
+        sessionEndedAt: new Date().toISOString()
+      } : p));
       alert("Exam session ended successfully.");
     } catch (err) {
       console.error("Failed to end exam session:", err);
@@ -528,6 +966,8 @@ function PaperUpload({ user }) {
           })
         ));
       }
+      setExams(prev => prev.map(ex => ex.id === exam.id ? { ...ex, examOtp: otp } : ex));
+      setPapers(prev => prev.map(p => p.examId === exam.id ? { ...p, examOtp: otp } : p));
       alert(`New Room OTP generated: ${otp}`);
     } catch (err) {
       alert("Failed to regenerate OTP: " + err.message);
@@ -554,6 +994,15 @@ function PaperUpload({ user }) {
       if (selectedPaper && selectedPaper.id === paper.id) {
         setSelectedPaper({ ...selectedPaper, isStarted: true, examOtp: otp, status: 'published', isVisible: true, isHidden: false });
       }
+      setPapers(prev => prev.map(p => p.id === paper.id ? {
+        ...p,
+        isStarted: true,
+        examOtp: otp,
+        sessionStartedAt: new Date().toISOString(),
+        status: 'published',
+        isVisible: true,
+        isHidden: false
+      } : p));
 
       // 2. Dispatch FCM notification via backend (best-effort, non-blocking)
       try {
@@ -593,6 +1042,11 @@ function PaperUpload({ user }) {
       if (selectedPaper && selectedPaper.id === paper.id) {
         setSelectedPaper({ ...selectedPaper, isStarted: false });
       }
+      setPapers(prev => prev.map(p => p.id === paper.id ? {
+        ...p,
+        isStarted: false,
+        sessionEndedAt: new Date().toISOString()
+      } : p));
     } catch (err) {
       alert("Failed to end session: " + err.message);
     } finally {
@@ -611,6 +1065,7 @@ function PaperUpload({ user }) {
       if (selectedPaper && selectedPaper.id === paper.id) {
         setSelectedPaper({ ...selectedPaper, examOtp: otp });
       }
+      setPapers(prev => prev.map(p => p.id === paper.id ? { ...p, examOtp: otp } : p));
       alert(`New Room OTP generated: ${otp}`);
     } catch (err) {
       alert("Failed to regenerate OTP: " + err.message);
@@ -635,6 +1090,10 @@ function PaperUpload({ user }) {
         deletePromises.push(deleteDoc(doc.ref));
       });
       await Promise.all(deletePromises);
+      setPapers(prev => prev.filter(p => p.id !== paperId));
+      if (selectedPaper && selectedPaper.id === paperId) {
+        setSelectedPaper(null);
+      }
     } catch (err) {
       console.error("Failed to delete paper:", err);
       alert("Failed to delete paper: " + err.message);
@@ -651,9 +1110,8 @@ function PaperUpload({ user }) {
     setLoading(true);
     try {
       // 1. Create new paper with same fields but new title
-      const newPaperRef = await addDoc(collection(db, 'papers'), {
+      const duplicatePaperData = {
         ...paper,
-        id: undefined,
         title: duplicatePaperTitle.trim(),
         status: 'draft',
         isStarted: false,
@@ -664,7 +1122,9 @@ function PaperUpload({ user }) {
         createdById: user?.uid || '',
         createdByEmail: user?.email || '',
         createdBy: user?.name || '',
-      });
+      };
+      delete duplicatePaperData.id;
+      const newPaperRef = await addDoc(collection(db, 'papers'), duplicatePaperData);
       // 2. Copy all questions from original paper
       const qSnap = await getDocs(query(collection(db, 'questions'), where('paperId', '==', paper.id)));
       await Promise.all(qSnap.docs.map((qDoc, idx) =>
@@ -674,6 +1134,7 @@ function PaperUpload({ user }) {
           order: idx,
         })
       ));
+      setPapers(prev => [{ id: newPaperRef.id, ...duplicatePaperData }, ...prev]);
       setDuplicatingPaperId(null);
       setDuplicatePaperTitle('');
       alert(`✅ Paper set duplicated as "${duplicatePaperTitle.trim()}" (draft). ${qSnap.size} questions copied.`);
@@ -691,20 +1152,63 @@ function PaperUpload({ user }) {
     try {
       const ExcelJS = (await import('exceljs')).default;
 
-      // Fetch all paper sets belonging to this exam
-      const papersSnap = await getDocs(query(collection(db, 'papers'), where('examId', '==', exam.id)));
-      const examPapers = [];
-      papersSnap.forEach(d => examPapers.push({ id: d.id, ...d.data() }));
+      // Fetch all paper sets belonging to this exam (check context papers in Supabase mode or fallback to Firestore)
+      let examPapers = [];
+      if (activeDataSource === 'supabase' && Array.isArray(papers) && papers.length > 0) {
+        examPapers = papers.filter(p => p.examId === exam.id);
+      }
+      if (examPapers.length === 0) {
+        try {
+          const papersSnap = await getDocs(query(collection(db, 'papers'), where('examId', '==', exam.id)));
+          papersSnap.forEach(d => examPapers.push({ id: d.id, ...d.data() }));
+        } catch (err) {
+          console.warn('Firestore papers fetch failed:', err);
+        }
+      }
+      // If still empty in Supabase mode, check contextPapers directly
+      if (examPapers.length === 0 && Array.isArray(contextPapers)) {
+        examPapers = contextPapers.filter(p => p.examId === exam.id);
+      }
       examPapers.sort((a, b) => (a.title || '').localeCompare(b.title || ''));
 
-      // Fetch all questions for these papers
+      // Fetch all questions for these papers (support Supabase archive route and Firestore fallback)
       const paperIds = examPapers.map(p => p.id);
       const questionsByPaper = {};
+      const token = getAuthToken ? await getAuthToken() : (auth.currentUser ? await auth.currentUser.getIdToken() : '');
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
       for (const pid of paperIds) {
-        const qSnap = await getDocs(query(collection(db, 'questions'), where('paperId', '==', pid)));
-        const qs = [];
-        qSnap.forEach(d => qs.push({ id: d.id, ...d.data() }));
-        qs.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+        let qs = [];
+        if (activeDataSource === 'supabase') {
+          try {
+            const res = await fetch(`${API_BASE_URL}/admin/archive/paper-questions/${pid}`, { headers });
+            if (res.ok) {
+              const data = await res.json();
+              qs = data.questions || [];
+            }
+          } catch (err) {
+            console.warn(`Failed to fetch archived questions for paper ${pid}:`, err);
+          }
+        }
+        if (qs.length === 0) {
+          try {
+            const qSnap = await getDocs(query(collection(db, 'questions'), where('paperId', '==', pid)));
+            qSnap.forEach(d => qs.push({ id: d.id, ...d.data() }));
+            qs.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+          } catch (e) {
+            console.warn(`Firestore questions read failed for paper ${pid}:`, e);
+          }
+        }
+        // Fallback for live mode if questions were archived and removed from Firestore
+        if (qs.length === 0 && activeDataSource !== 'supabase') {
+          try {
+            const res = await fetch(`${API_BASE_URL}/admin/archive/paper-questions/${pid}`, { headers });
+            if (res.ok) {
+              const data = await res.json();
+              qs = data.questions || [];
+            }
+          } catch (err) {}
+        }
         questionsByPaper[pid] = qs;
       }
 
@@ -881,10 +1385,16 @@ function PaperUpload({ user }) {
         sheet.views = [{ state: 'frozen', xSplit: 0, ySplit: 1 }];
 
         // Find the paper matching this set name (Set A, Set B, etc.)
-        const matchingPaper = examPapers.find(p =>
-          p.title === setName ||
-          p.title?.toLowerCase() === setName.toLowerCase()
-        );
+        const setLetter = setName.replace(/set\s*/i, '').trim().toUpperCase(); // e.g. "A"
+        const matchingPaper = examPapers.find(p => {
+          const t = (p.title || '').trim().toLowerCase();
+          const target = setName.toLowerCase();
+          return t === target ||
+                 t === `set ${setLetter.toLowerCase()}` ||
+                 t.endsWith(`set ${setLetter.toLowerCase()}`) ||
+                 t.endsWith(` ${setLetter.toLowerCase()}`) ||
+                 (t.includes('set') && t.includes(setLetter.toLowerCase()));
+        }) || examPapers[SET_NAMES.indexOf(setName)];
         const qs = matchingPaper ? (questionsByPaper[matchingPaper.id] || []) : [];
 
         // Write questions (up to 100 rows minimum, or actual count)
@@ -967,8 +1477,7 @@ function PaperUpload({ user }) {
         ...(editPaperScheduleStart ? { scheduleStart: editPaperScheduleStart } : { scheduleStart: null }),
         ...(editPaperScheduleEnd ? { scheduleEnd: editPaperScheduleEnd } : { scheduleEnd: null })
       });
-      setSelectedPaper({ 
-        ...selectedPaper, 
+      const paperUpdates = { 
         title: editPaperTitle, 
         subject: editPaperSubject, 
         department: editPaperDepartment, 
@@ -976,7 +1485,9 @@ function PaperUpload({ user }) {
         durationMinutes: editPaperDuration ? parseInt(editPaperDuration) : null, 
         scheduleStart: editPaperScheduleStart || null, 
         scheduleEnd: editPaperScheduleEnd || null 
-      });
+      };
+      setSelectedPaper(prev => ({ ...prev, ...paperUpdates }));
+      setPapers(prev => prev.map(p => p.id === selectedPaper.id ? { ...p, ...paperUpdates } : p));
       setShowEditPaperInfo(false);
     } catch (err) {
       console.error("Failed to update paper info:", err);
@@ -1059,7 +1570,7 @@ function PaperUpload({ user }) {
     setLoading(true);
     try {
       const passPct = Number(examPassingPercentage) > 0 ? Number(examPassingPercentage) : 40;
-      await addDoc(collection(db, 'exams'), {
+      const newExamData = {
         name: examName,
         subject: examSubject,
         department: (examDepartments.includes('All') ? 'All' : (examDepartments[0] || examDepartment)),
@@ -1076,7 +1587,10 @@ function PaperUpload({ user }) {
         createdById: user?.uid || null,
         createdBy: user?.name || user?.email || 'Teacher',
         createdByEmail: user?.email || null
-      });
+      };
+      const examRef = await addDoc(collection(db, 'exams'), newExamData);
+      setExams(prev => [{ id: examRef.id, ...newExamData }, ...prev]);
+      setExpandedExams(prev => ({ ...prev, [examRef.id]: true }));
       setExamName(''); setExamSubject(''); setExamDepartment(user?.department || 'Computer Science & Engineering'); setExamSemester('Semester 7');
       setExamDuration(''); setExamScheduleStart(''); setExamScheduleEnd(''); setExamPassingPercentage('40');
       setShowCreateExam(false);
@@ -1098,7 +1612,7 @@ function PaperUpload({ user }) {
     const examIsVisible = exam.status === 'published' && exam.isVisible !== false && !exam.isHidden;
     setLoading(true);
     try {
-      await addDoc(collection(db, 'papers'), {
+      const paperDocData = {
         title: newSetTitle.trim(),
         examId: examId,
         subject: exam.subject,
@@ -1116,7 +1630,10 @@ function PaperUpload({ user }) {
         createdById: exam.createdById || user?.uid || null,
         createdBy: exam.createdBy || user?.name || user?.email || 'Teacher',
         createdByEmail: exam.createdByEmail || user?.email || null
-      });
+      };
+      const paperRef = await addDoc(collection(db, 'papers'), paperDocData);
+      setPapers(prev => [{ id: paperRef.id, ...paperDocData }, ...prev]);
+      setExpandedExams(prev => ({ ...prev, [examId]: true }));
       setNewSetTitle('');
       setAddingSetToExamId(null);
     } catch (err) {
@@ -1170,18 +1687,25 @@ function PaperUpload({ user }) {
 
       // Push shared attributes down to all child papers in one batch
       const examPapers = papers.filter(p => p.examId === examId);
+      const childPaperUpdates = {
+        subject: editExamSubject,
+        department: (editExamDepartments.includes('All') ? 'All' : (editExamDepartments[0] || editExamDepartment)),
+        departments: editExamDepartments.length > 0 ? editExamDepartments : [editExamDepartment],
+        semester: editExamSemester,
+        passingPercentage: passPct,
+        ...(editExamDuration ? { durationMinutes: parseInt(editExamDuration) } : { durationMinutes: null }),
+        ...(editExamScheduleStart ? { scheduleStart: editExamScheduleStart } : { scheduleStart: null }),
+        ...(editExamScheduleEnd ? { scheduleEnd: editExamScheduleEnd } : { scheduleEnd: null })
+      };
       await Promise.all(examPapers.map(paper =>
-        updateDoc(doc(db, 'papers', paper.id), {
-          subject: editExamSubject,
-          department: (editExamDepartments.includes('All') ? 'All' : (editExamDepartments[0] || editExamDepartment)),
-          departments: editExamDepartments.length > 0 ? editExamDepartments : [editExamDepartment],
-          semester: editExamSemester,
-          passingPercentage: passPct,
-          ...(editExamDuration ? { durationMinutes: parseInt(editExamDuration) } : { durationMinutes: null }),
-          ...(editExamScheduleStart ? { scheduleStart: editExamScheduleStart } : { scheduleStart: null }),
-          ...(editExamScheduleEnd ? { scheduleEnd: editExamScheduleEnd } : { scheduleEnd: null })
-        })
+        updateDoc(doc(db, 'papers', paper.id), childPaperUpdates)
       ));
+
+      setExams(prev => prev.map(ex => ex.id === examId ? { ...ex, ...updatedExamData } : ex));
+      setPapers(prev => prev.map(p => p.examId === examId ? { ...p, ...childPaperUpdates } : p));
+      if (selectedPaper && selectedPaper.examId === examId) {
+        setSelectedPaper(prev => ({ ...prev, ...childPaperUpdates }));
+      }
 
       setEditingExamId(null);
       alert(`Exam settings updated and applied to all ${examPapers.length} paper set(s).`);
@@ -1210,8 +1734,70 @@ function PaperUpload({ user }) {
         await deleteDoc(doc(db, 'papers', paper.id));
       }
       await deleteDoc(doc(db, 'exams', examId));
+      setExams(prev => prev.filter(ex => ex.id !== examId));
+      setPapers(prev => prev.filter(p => p.examId !== examId));
+      if (selectedPaper && selectedPaper.examId === examId) {
+        setSelectedPaper(null);
+      }
     } catch (err) {
       alert('Failed to delete exam: ' + err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCleanupEmptyExams = async () => {
+    try {
+      setLoading(true);
+      const token = getAuthToken ? await getAuthToken() : (auth.currentUser ? await auth.currentUser.getIdToken(true) : '');
+      const prevRes = await fetch(`${API_BASE_URL}/admin/database/prune-empty-exams-preview?days=5`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!prevRes.ok) throw new Error('Failed to fetch preview from backend');
+      const prev = await prevRes.json();
+
+      if (prev.emptyExamsToPruneCount === 0) {
+        alert('✅ No empty exam templates older than 5 days found in Firebase.');
+        setLoading(false);
+        return;
+      }
+
+      const confirmed = window.confirm(
+        `🧹 Remove ${prev.emptyExamsToPruneCount} Empty Exam Templates (>5 Days Old)?\n\n` +
+        `These exams are from past weeks and currently have 0 question paper sets.\n` +
+        `All active/recent exams (${prev.examsToPreserveCount}) will be preserved.\n` +
+        `All past exams remain 100% archived in Supabase Cloud.\n\n` +
+        `Proceed to delete these 0-set templates from Firebase?`
+      );
+
+      if (!confirmed) {
+        setLoading(false);
+        return;
+      }
+
+      const res = await fetch(`${API_BASE_URL}/admin/database/prune-empty-exams`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ days: 5 })
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Cleanup failed');
+
+      alert(`🎉 Successfully removed ${data.deletedExams} empty exam templates from Firebase!`);
+      if (refreshExams) refreshExams();
+      if (refreshPapers) refreshPapers();
+      // Reload local exams state
+      getDocs(collection(db, 'exams')).then(snap => {
+        const eList = [];
+        snap.forEach(d => eList.push({ id: d.id, ...d.data() }));
+        setExams(eList.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)));
+      });
+    } catch (err) {
+      alert('Cleanup Error: ' + err.message);
     } finally {
       setLoading(false);
     }
@@ -1321,14 +1907,23 @@ function PaperUpload({ user }) {
       {!selectedPaper ? (
         <div>
           {/* Header */}
-          <div className="flex-between" style={{ marginBottom: '1.5rem' }}>
+          <div className="flex-between" style={{ marginBottom: '1.5rem', flexWrap: 'wrap', gap: '1rem' }}>
             <div>
-              <h3 style={{ fontSize: '1.5rem' }}>MCQ Examination Papers</h3>
+              <h3 style={{ fontSize: '1.5rem', margin: 0 }}>MCQ Examination Papers</h3>
               <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginTop: '0.25rem' }}>
                 Create an Exam first, then add multiple paper sets under it. All sets share the same subject, department, duration and schedule.
               </p>
             </div>
-            <div className="flex-row" style={{ gap: '0.75rem' }}>
+            <div className="flex-row" style={{ gap: '0.75rem', flexWrap: 'wrap' }}>
+              <button
+                className="btn btn-secondary"
+                style={{ fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                onClick={handleManualRefresh}
+                disabled={loading || isRefreshingPapers}
+                title="Sync latest question papers and exams from server"
+              >
+                {isRefreshingPapers ? '⏳ Syncing...' : '🔄 Refresh Papers'}
+              </button>
               <button className="btn btn-primary" onClick={() => { setShowCreateExam(true); setShowCreatePaper(false); }}>
                 📋 Create New Exam
               </button>
@@ -1339,12 +1934,38 @@ function PaperUpload({ user }) {
               <button className="btn btn-secondary" style={{ fontSize: '0.8rem' }} onClick={() => { setShowCreatePaper(true); setShowCreateExam(false); }}>
                 ➕ Standalone Paper
               </button>
+              {isSuperAdmin && (
+                <button
+                  className="btn btn-secondary"
+                  style={{ fontSize: '0.8rem', background: 'rgba(234, 88, 12, 0.12)', color: '#ea580c', border: '1px solid rgba(234, 88, 12, 0.35)', fontWeight: 600 }}
+                  onClick={handleCleanupEmptyExams}
+                  disabled={loading}
+                  title="Remove empty exam templates (>5 days old, 0 sets) from Firebase"
+                >
+                  🧹 Remove 0-Set Old Exams
+                </button>
+              )}
             </div>
           </div>
 
           {/* Excel Import Modal */}
           {showImportModal && (
-            <ExamImport user={user} onClose={() => setShowImportModal(false)} onImported={() => setShowImportModal(false)} />
+            <ExamImport
+              user={user}
+              onClose={() => setShowImportModal(false)}
+              onImported={(importedData) => {
+                setShowImportModal(false);
+                if (importedData?.exam) {
+                  setExams(prev => [importedData.exam, ...prev.filter(e => e.id !== importedData.exam.id)]);
+                }
+                if (Array.isArray(importedData?.papers) && importedData.papers.length > 0) {
+                  setPapers(prev => [...importedData.papers, ...prev]);
+                  if (importedData.exam?.id) {
+                    setExpandedExams(prev => ({ ...prev, [importedData.exam.id]: true }));
+                  }
+                }
+              }}
+            />
           )}
 
           {/* Super Admin Global Filter Controls */}
@@ -1915,6 +2536,31 @@ function PaperUpload({ user }) {
                                   </button>
                                   <ActionMenu actions={[
                                     {
+                                      icon: '🖨️',
+                                      label: 'Download / Print Set',
+                                      onClick: async () => {
+                                        try {
+                                          let setQuestions = [];
+                                          if (activeDataSource === 'supabase') {
+                                            const token = getAuthToken ? await getAuthToken() : (auth.currentUser ? await auth.currentUser.getIdToken() : '');
+                                            const headers = token ? { Authorization: `Bearer ${token}` } : {};
+                                            const res = await fetch(`${API_BASE_URL}/admin/archive/paper-questions/${paper.id}`, { headers });
+                                            if (res.ok) {
+                                              const data = await res.json();
+                                              setQuestions = data.questions || [];
+                                            }
+                                          } else {
+                                            const qSnap = await getDocs(query(collection(db, 'questions'), where('paperId', '==', paper.id)));
+                                            qSnap.forEach(d => setQuestions.push({ id: d.id, ...d.data() }));
+                                            setQuestions.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+                                          }
+                                          handleDownloadPaper(paper, setQuestions);
+                                        } catch (err) {
+                                          alert('Failed to load questions for download: ' + err.message);
+                                        }
+                                      }
+                                    },
+                                    {
                                       icon: isPaperVisible ? '🔒' : '👁️',
                                       label: isPaperVisible ? 'Hide from App' : 'Publish Set',
                                       onClick: (e) => handleTogglePaperVisibility(paper, e),
@@ -2061,6 +2707,15 @@ function PaperUpload({ user }) {
               ⬅️ Back to Papers List
             </button>
             <div className="flex-row" style={{ gap: '0.75rem', alignItems: 'center' }}>
+              <button
+                className="btn btn-secondary"
+                style={{ background: 'linear-gradient(135deg, #4f46e5, #4338ca)', color: '#fff', fontWeight: 600, border: 'none' }}
+                onClick={() => handleDownloadPaper(selectedPaper, questions)}
+                title="Download or Print full question paper with marks & answer key"
+              >
+                🖨️ Download / Print Paper
+              </button>
+
               {selectedPaper.isStarted && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', background: 'rgba(16, 185, 129, 0.15)', border: '1px solid #10b981', padding: '0.4rem 0.8rem', borderRadius: '8px' }}>
                   <span style={{ fontSize: '0.8rem', color: '#10b981', fontWeight: 'bold' }}>🟢 Active Room OTP:</span>

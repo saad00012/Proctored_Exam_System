@@ -220,7 +220,7 @@ async function performFullFirebaseBackupAndSupabaseSync() {
   try {
     console.log('📦 [5/5] Creating comprehensive destination tables & upserting all records...');
 
-    await client.query(`
+    const ddlScript = `
       CREATE TABLE IF NOT EXISTS archived_exams (
         exam_id TEXT PRIMARY KEY,
         title TEXT,
@@ -488,7 +488,15 @@ async function performFullFirebaseBackupAndSupabaseSync() {
 
       ALTER TABLE archived_custom_collections ADD COLUMN IF NOT EXISTS raw_data JSONB;
       ALTER TABLE archived_custom_collections ADD COLUMN IF NOT EXISTS mirrored_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
-    `);
+    `;
+
+    for (const stmt of ddlScript.split(';').map(s => s.trim()).filter(Boolean)) {
+      try {
+        await client.query(stmt);
+      } catch (ddlErr) {
+        console.warn('Schema DDL notice:', ddlErr.message);
+      }
+    }
 
     // A. Ingest Exams (Including all modifications, schedules, OTPs)
     console.log(`📤 Upserting ${live.exams.length} exams into archived_exams...`);
@@ -574,6 +582,9 @@ async function performFullFirebaseBackupAndSupabaseSync() {
 
     // D. Ingest Exam Attempts (All student submissions, answers, scores, elapsed times)
     console.log(`📤 Upserting ${live.attempts.length} attempts into archived_attempts...`);
+    const paperMap = new Map((live.papers || []).map(p => [String(p._id || p.id), p]));
+    const examMap = new Map((live.exams || []).map(e => [String(e._id || e.id), e]));
+
     const attemptCols = [
       'attempt_id', 'student_id', 'student_prn', 'student_name', 'student_email',
       'department', 'semester', 'exam_id', 'exam_title', 'paper_id', 'paper_title',
@@ -582,7 +593,7 @@ async function performFullFirebaseBackupAndSupabaseSync() {
     ];
     const attemptUpdateCols = [
       'student_prn', 'student_name', 'student_email', 'department', 'semester',
-      'exam_title', 'paper_title', 'score', 'total_marks', 'percentage', 'status',
+      'exam_id', 'exam_title', 'paper_title', 'score', 'total_marks', 'percentage', 'status',
       'warnings', 'answers', 'elapsed_time', 'submitted_at', 'raw_data'
     ];
     const attemptRows = live.attempts.map(att => {
@@ -593,18 +604,29 @@ async function performFullFirebaseBackupAndSupabaseSync() {
       }
       const sDate = att.startedAt ? new Date(att.startedAt) : null;
       const subDate = att.submittedAt ? new Date(att.submittedAt) : null;
+
+      const pDoc = att.paperId ? paperMap.get(String(att.paperId)) : null;
+      const resolvedExamId = att.examId || pDoc?.examId || null;
+      const eDoc = resolvedExamId ? examMap.get(String(resolvedExamId)) : null;
+      const resolvedExamTitle = (att.examTitle && att.examTitle !== 'N/A') 
+        ? att.examTitle 
+        : (eDoc?.name || eDoc?.title || pDoc?.subject || 'N/A');
+      const resolvedPaperTitle = (att.paperTitle && att.paperTitle !== 'N/A')
+        ? att.paperTitle
+        : (pDoc?.title || 'N/A');
+
       return {
         attempt_id: aId,
         student_id: att.studentId || null,
         student_prn: att.prnNumber || att.prn || 'N/A',
         student_name: att.studentName || 'Student',
         student_email: att.studentEmail || '',
-        department: att.department || 'N/A',
-        semester: att.semester || 'N/A',
-        exam_id: att.examId || null,
-        exam_title: att.examTitle || 'N/A',
+        department: att.department || pDoc?.department || 'N/A',
+        semester: att.semester || pDoc?.semester || 'N/A',
+        exam_id: resolvedExamId,
+        exam_title: resolvedExamTitle,
         paper_id: att.paperId || null,
-        paper_title: att.paperTitle || 'N/A',
+        paper_title: resolvedPaperTitle,
         score: typeof att.score === 'number' ? att.score : null,
         total_marks: typeof att.totalMarks === 'number' ? att.totalMarks : null,
         percentage: percent,

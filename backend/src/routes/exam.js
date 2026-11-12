@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../firebase');
 const { verifyToken } = require('../middleware/auth');
+const { getOrSetCache, invalidateCache } = require('../redis');
 
 // In-memory paper duration cache (TTL: 60s) to minimize Firestore reads under heavy load
 const paperDurationCache = new Map();
@@ -52,12 +53,15 @@ router.post('/start-exam', verifyToken, async (req, res) => {
       return res.status(500).json({ error: 'Database connection is required to start an exam.' });
     }
 
-    // 0. Hard Server-Side Version Gate for Students
+    // 0. Hard Server-Side Version Gate for Students (Cached for 15 mins to eliminate redundant reads)
     if (req.user.role === 'student') {
       try {
-        const verDoc = await db.collection('settings').doc('app_version').get();
-        if (verDoc.exists) {
-          const verData = verDoc.data();
+        const verData = await getOrSetCache('settings:app_version', 900, async () => {
+          const verDoc = await db.collection('settings').doc('app_version').get();
+          return verDoc.exists ? verDoc.data() : null;
+        });
+
+        if (verData) {
           const forceUpdate = Boolean(verData.forceUpdate);
           const minRequired = parseInt(verData.minRequiredVersionCode) || 1;
           const studentVer = parseInt(appVersionCode || req.headers['x-app-version-code']) || 0;
@@ -144,17 +148,21 @@ const parseScheduleDate = (dateStr) => {
       }
     }
 
-    // 2. Load Warning Threshold and Duration
+    // 2. Load Warning Threshold and Duration (Cached for 10 mins)
     let defaultDurationSeconds = paperObj.durationMinutes ? (parseInt(paperObj.durationMinutes) * 60) : null;
     let warningThreshold = 3;
 
-    const configDoc = await db.collection('settings').doc('config').get();
-    if (configDoc.exists) {
+    const configData = await getOrSetCache('settings:config', 600, async () => {
+      const configDoc = await db.collection('settings').doc('config').get();
+      return configDoc.exists ? configDoc.data() : {};
+    });
+
+    if (configData) {
       if (!defaultDurationSeconds) {
-        const durationMin = configDoc.data().defaultDuration || 45;
+        const durationMin = configData.defaultDuration || 45;
         defaultDurationSeconds = durationMin * 60;
       }
-      warningThreshold = configDoc.data().warningThreshold || 3;
+      warningThreshold = configData.warningThreshold || 3;
     }
     if (!defaultDurationSeconds) defaultDurationSeconds = 2700;
 
@@ -441,6 +449,11 @@ router.post('/submit-answer', verifyToken, async (req, res) => {
     return res.status(400).json({ error: 'Paper ID, question ID, and selected option index are required.' });
   }
 
+  const parsedOptionIndex = Number(selectedOptionIndex);
+  if (!Number.isInteger(parsedOptionIndex) || parsedOptionIndex < -1 || parsedOptionIndex > 20) {
+    return res.status(400).json({ error: 'Invalid selected option index: must be an integer.' });
+  }
+
   const studentId = req.user.uid;
   const attemptId = `${studentId}_${paperId}`;
 
@@ -467,7 +480,7 @@ router.post('/submit-answer', verifyToken, async (req, res) => {
       }
 
       const answers = attempt.answers || {};
-      answers[questionId] = selectedOptionIndex;
+      answers[questionId] = parsedOptionIndex;
 
       const startedAt = new Date(attempt.startedAt).getTime();
       const now = Date.now();
@@ -858,8 +871,6 @@ router.post('/auto-submit', verifyToken, async (req, res) => {
       totalQuestions: total,
       passingPercentage
     });
-
-    heartbeatThrottleCache.delete(attemptId);
   } catch (error) {
     console.error('Error in /auto-submit:', error);
     res.status(500).json({ error: 'Failed to submit exam: ' + error.message });

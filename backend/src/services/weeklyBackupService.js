@@ -67,6 +67,18 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
 
   // 3. Batch Archival into Supabase PostgreSQL
   console.log(`[Weekly Archival] Migrating ${eligibleAttempts.length} attempts to Supabase...`);
+
+  const paperMap = new Map();
+  const examMap = new Map();
+  if (eligibleAttempts.length > 0) {
+    try {
+      const pSnap = await db.collection('papers').get();
+      pSnap.forEach(d => paperMap.set(d.id, d.data()));
+      const eSnap = await db.collection('exams').get();
+      eSnap.forEach(d => examMap.set(d.id, d.data()));
+    } catch (_) {}
+  }
+
   const client = await pool.connect();
 
   let archivedAttemptsCount = 0;
@@ -87,18 +99,28 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
         const sDate = att.startedAt ? new Date(att.startedAt) : null;
         const subDate = att.submittedAt ? new Date(att.submittedAt) : null;
 
+        const pDoc = att.paperId ? paperMap.get(String(att.paperId)) : null;
+        const resolvedExamId = att.examId || pDoc?.examId || null;
+        const eDoc = resolvedExamId ? examMap.get(String(resolvedExamId)) : null;
+        const resolvedExamTitle = (att.examTitle && att.examTitle !== 'N/A')
+          ? att.examTitle
+          : (eDoc?.name || eDoc?.title || pDoc?.subject || 'N/A');
+        const resolvedPaperTitle = (att.paperTitle && att.paperTitle !== 'N/A')
+          ? att.paperTitle
+          : (pDoc?.title || 'N/A');
+
         return {
           attempt_id: att.id,
           student_id: att.studentId || null,
           student_prn: att.prnNumber || att.prn || 'N/A',
           student_name: att.studentName || 'Student',
           student_email: att.studentEmail || '',
-          department: att.department || 'N/A',
-          semester: att.semester || 'N/A',
-          exam_id: att.examId || null,
-          exam_title: att.examTitle || 'N/A',
+          department: att.department || pDoc?.department || 'N/A',
+          semester: att.semester || pDoc?.semester || 'N/A',
+          exam_id: resolvedExamId,
+          exam_title: resolvedExamTitle,
           paper_id: att.paperId || null,
-          paper_title: att.paperTitle || 'N/A',
+          paper_title: resolvedPaperTitle,
           score: typeof att.score === 'number' ? att.score : null,
           total_marks: typeof att.totalMarks === 'number' ? att.totalMarks : null,
           percentage: percent,
@@ -112,7 +134,7 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
         };
       });
 
-      // Construct parameterized bulk insert with ON CONFLICT DO NOTHING
+      // Construct parameterized bulk insert with ON CONFLICT DO UPDATE
       const placeholders = [];
       const values = [];
       let pIdx = 1;
@@ -135,7 +157,19 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
           score, total_marks, percentage, status, warnings, answers, elapsed_time,
           started_at, submitted_at, raw_data
         ) VALUES ${placeholders.join(', ')}
-        ON CONFLICT (attempt_id) DO NOTHING;
+        ON CONFLICT (attempt_id) DO UPDATE SET
+          exam_id = COALESCE(EXCLUDED.exam_id, archived_attempts.exam_id),
+          exam_title = CASE WHEN EXCLUDED.exam_title IS NOT NULL AND EXCLUDED.exam_title != 'N/A' THEN EXCLUDED.exam_title ELSE archived_attempts.exam_title END,
+          paper_title = CASE WHEN EXCLUDED.paper_title IS NOT NULL AND EXCLUDED.paper_title != 'N/A' THEN EXCLUDED.paper_title ELSE archived_attempts.paper_title END,
+          score = EXCLUDED.score,
+          total_marks = EXCLUDED.total_marks,
+          percentage = EXCLUDED.percentage,
+          status = EXCLUDED.status,
+          warnings = EXCLUDED.warnings,
+          answers = EXCLUDED.answers,
+          elapsed_time = EXCLUDED.elapsed_time,
+          submitted_at = EXCLUDED.submitted_at,
+          raw_data = EXCLUDED.raw_data;
       `;
 
       await client.query(sql, values);
@@ -275,6 +309,11 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
  * 3. Prunes them from Firebase so live Firestore returns to 0 attempts and 0 violations.
  */
 function startWeeklyBackupService() {
+  if (process.env.ENABLE_AUTO_DAILY_ARCHIVAL === 'false' || process.env.DISABLE_DAILY_ARCHIVAL === 'true') {
+    console.log('⏸️ [Daily Archival Service] Automated archival & prune is currently DISABLED via configuration.');
+    return;
+  }
+
   const CHECK_INTERVAL_MS = 15 * 60 * 1000; // Check every 15 minutes
 
   // Initial check after 30 seconds
@@ -291,6 +330,9 @@ function startWeeklyBackupService() {
 
 async function tryCheckDailyEveningArchival() {
   try {
+    if (process.env.ENABLE_AUTO_DAILY_ARCHIVAL === 'false' || process.env.DISABLE_DAILY_ARCHIVAL === 'true') {
+      return;
+    }
     if (!db) return;
     
     // Calculate current time in IST (UTC+5:30)

@@ -374,6 +374,9 @@ async function syncTodayLiveToSupabase({ triggeredBy = 'Admin Manual Sync' } = {
     }
 
     // D. Upsert Attempts (Preserving history, updating in-flight or completed)
+    const incPaperMap = new Map((liveData.papers || []).map(p => [String(p._id || p.id), p]));
+    const incExamMap = new Map((liveData.exams || []).map(e => [String(e._id || e.id), e]));
+
     for (const att of liveData.attempts) {
       const aId = att._id || att.id;
       let percent = null;
@@ -383,6 +386,16 @@ async function syncTodayLiveToSupabase({ triggeredBy = 'Admin Manual Sync' } = {
       const sDate = att.startedAt ? new Date(att.startedAt) : null;
       const subDate = att.submittedAt ? new Date(att.submittedAt) : null;
 
+      const pDoc = att.paperId ? incPaperMap.get(String(att.paperId)) : null;
+      const resolvedExamId = att.examId || pDoc?.examId || null;
+      const eDoc = resolvedExamId ? incExamMap.get(String(resolvedExamId)) : null;
+      const resolvedExamTitle = (att.examTitle && att.examTitle !== 'N/A')
+        ? att.examTitle
+        : (eDoc?.name || eDoc?.title || pDoc?.subject || 'N/A');
+      const resolvedPaperTitle = (att.paperTitle && att.paperTitle !== 'N/A')
+        ? att.paperTitle
+        : (pDoc?.title || 'N/A');
+
       await client.query(`
         INSERT INTO archived_attempts (
           attempt_id, student_id, student_prn, student_name, student_email,
@@ -391,6 +404,9 @@ async function syncTodayLiveToSupabase({ triggeredBy = 'Admin Manual Sync' } = {
           started_at, submitted_at, raw_data
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
         ON CONFLICT (attempt_id) DO UPDATE SET
+          exam_id = COALESCE(EXCLUDED.exam_id, archived_attempts.exam_id),
+          exam_title = CASE WHEN EXCLUDED.exam_title IS NOT NULL AND EXCLUDED.exam_title != 'N/A' THEN EXCLUDED.exam_title ELSE archived_attempts.exam_title END,
+          paper_title = CASE WHEN EXCLUDED.paper_title IS NOT NULL AND EXCLUDED.paper_title != 'N/A' THEN EXCLUDED.paper_title ELSE archived_attempts.paper_title END,
           score = EXCLUDED.score,
           total_marks = EXCLUDED.total_marks,
           percentage = EXCLUDED.percentage,
@@ -406,12 +422,12 @@ async function syncTodayLiveToSupabase({ triggeredBy = 'Admin Manual Sync' } = {
         att.prnNumber || att.prn || 'N/A',
         att.studentName || 'Student',
         att.studentEmail || '',
-        att.department || 'N/A',
-        att.semester || 'N/A',
-        att.examId || null,
-        att.examTitle || 'N/A',
+        att.department || pDoc?.department || 'N/A',
+        att.semester || pDoc?.semester || 'N/A',
+        resolvedExamId,
+        resolvedExamTitle,
         att.paperId || null,
-        att.paperTitle || 'N/A',
+        resolvedPaperTitle,
         typeof att.score === 'number' ? att.score : null,
         typeof att.totalMarks === 'number' ? att.totalMarks : null,
         percent,

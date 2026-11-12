@@ -15,6 +15,7 @@ const { startSweepService } = require('./services/sweepService');
 const { startWeeklyBackupService } = require('./services/weeklyBackupService');
 
 const app = express();
+app.set('trust proxy', 1); // Required behind Render/reverse proxies so express-rate-limit reads real client IP
 app.set('etag', false); // Disable 304 caching for live dashboard updates
 const PORT = process.env.PORT || 5000;
 const rateLimit = require('express-rate-limit');
@@ -104,6 +105,17 @@ startSweepService(180000);
 
 // Start Automated Weekly Archival Service
 startWeeklyBackupService();
+
+
+
+
+
+
+
+
+
+
+
 
 // Start Server
 app.listen(PORT, () => {

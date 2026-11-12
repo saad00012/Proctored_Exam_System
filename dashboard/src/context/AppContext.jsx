@@ -7,6 +7,19 @@ import { trackDocumentReads, setTelemetryUser } from '../utils/telemetry';
 
 const AppContext = createContext(null);
 
+const DEFAULT_DEPARTMENTS = [
+  'AI & DS Engineering',
+  'Civil Engineering',
+  'Civil & Environmental Engineering',
+  'Computer Science & Engineering',
+  'Electrical Engineering',
+  'Electrical & Computer Engineering',
+  'Electronics & Telecommunication Engineering',
+  'Mechanical Engineering',
+  'Mechanical & Mechatronics Engineering',
+  'Applied Science & Engineering'
+];
+
 export function AppProvider({ children }) {
   const [user, setUser] = useState(null);
   const [role, setRole] = useState('teacher'); // 'superadmin' or 'teacher'
@@ -18,19 +31,6 @@ export function AppProvider({ children }) {
   const [attempts, setAttempts] = useState([]);
   const [papers, setPapers] = useState([]);
   const [exams, setExams] = useState([]);
-  const DEFAULT_DEPARTMENTS = [
-    'AI & DS Engineering',
-    'Civil Engineering',
-    'Civil & Environmental Engineering',
-    'Computer Science & Engineering',
-    'Electrical Engineering',
-    'Electrical & Computer Engineering',
-    'Electronics & Telecommunication Engineering',
-    'Mechanical Engineering',
-    'Mechanical & Mechatronics Engineering',
-    'Applied Science & Engineering'
-  ];
-
   const [departments, setDepartments] = useState(DEFAULT_DEPARTMENTS);
   const [questions, setQuestions] = useState([]);
   const [allowedDomains, setAllowedDomains] = useState(['dnyanshree.edu.in']);
@@ -90,6 +90,18 @@ export function AppProvider({ children }) {
   });
   const [supabaseExams, setSupabaseExams] = useState([]);
   const [supabasePapers, setSupabasePapers] = useState([]);
+
+  // Unified state setters that update both live and cold archive representations in memory
+  // so that creating, updating time, deleting, or starting exams immediately updates the UI with 0 extra reads
+  const setUnifiedPapers = useCallback((updater) => {
+    setPapers(prev => typeof updater === 'function' ? updater(prev) : updater);
+    setSupabasePapers(prev => typeof updater === 'function' ? updater(prev) : updater);
+  }, []);
+
+  const setUnifiedExams = useCallback((updater) => {
+    setExams(prev => typeof updater === 'function' ? updater(prev) : updater);
+    setSupabaseExams(prev => typeof updater === 'function' ? updater(prev) : updater);
+  }, []);
   const [archiveParticipantsCache, setArchiveParticipantsCache] = useState({});
   const [isSupabaseLoading, setIsSupabaseLoading] = useState(false);
   const [hasSupabaseLoaded, setHasSupabaseLoaded] = useState(false);
@@ -686,6 +698,8 @@ export function AppProvider({ children }) {
     setAttempts,
     papers: activeDataSource === 'supabase' && supabasePapers.length > 0 ? supabasePapers : papers,
     exams: activeDataSource === 'supabase' && supabaseExams.length > 0 ? supabaseExams : exams,
+    setPapers: setUnifiedPapers,
+    setExams: setUnifiedExams,
     rawFirebasePapers: papers,
     rawFirebaseExams: exams,
     questions,

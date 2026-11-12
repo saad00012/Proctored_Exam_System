@@ -10,7 +10,7 @@ const isLocalhost = typeof window !== 'undefined' && (
 );
 
 const API_BASE_URL = isLocalhost 
-  ? (typeof window !== 'undefined' && window.location.hostname.startsWith('192.168.') 
+  ? (window.location.hostname.startsWith('192.168.') 
       ? `http://${window.location.hostname}:5000` 
       : 'http://localhost:5000') 
   : (import.meta.env.VITE_API_URL || 'https://proctored-exam-system-3z35.onrender.com');

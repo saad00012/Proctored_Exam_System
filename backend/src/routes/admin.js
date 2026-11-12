@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { admin, db } = require('../firebase');
 const { verifyToken, isAdmin, isTeacherOrAdmin } = require('../middleware/auth');
+const { getOrSetCache, invalidateCache } = require('../redis');
 
 // Helper to check if caller has permission over a student target
 const canManageUser = (caller, targetUser) => {
@@ -40,6 +41,9 @@ router.patch('/users/:uid/suspend', verifyToken, async (req, res) => {
       suspended: suspended, 
       suspendedAt: suspended ? new Date().toISOString() : null 
     });
+
+    // Invalidate Redis profile cache so suspension takes effect immediately
+    await invalidateCache(`user_profile:${uid}`);
 
     try {
       await admin.auth().updateUser(uid, { disabled: suspended });
@@ -986,7 +990,7 @@ router.post('/database/backup-and-prune-exam-data', verifyToken, async (req, res
 });
 
 // Preview Pruning of Old Question Papers (>5 days) - SUPERADMIN ONLY
-const { getOldPapersPreview, pruneOldPapers } = require('../services/pruneOldPapersService');
+const { getOldPapersPreview, pruneOldPapers, getEmptyExamsPreview, pruneEmptyExams } = require('../services/pruneOldPapersService');
 router.get('/database/prune-old-papers-preview', verifyToken, async (req, res) => {
   if (!isAdmin(req.user)) {
     return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
@@ -1018,6 +1022,57 @@ router.post('/database/prune-old-papers', verifyToken, async (req, res) => {
   } catch (error) {
     console.error('Prune Old Papers Error:', error);
     res.status(500).json({ error: 'Failed to prune old papers: ' + error.message });
+  }
+});
+
+// Preview Empty Exam Templates (>5 days old, 0 sets) - SUPERADMIN ONLY
+router.get('/database/prune-empty-exams-preview', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const days = parseInt(req.query.days) || 5;
+    const { preview } = await getEmptyExamsPreview({ days });
+    res.json(preview);
+  } catch (error) {
+    console.error('Empty Exams Preview Error:', error);
+    res.status(500).json({ error: 'Failed to preview empty exams: ' + error.message });
+  }
+});
+
+// Safely Remove Empty Exam Templates (>5 days old, 0 sets) - SUPERADMIN ONLY
+router.post('/database/prune-empty-exams', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: SuperAdmin privileges required.' });
+  }
+
+  try {
+    const days = parseInt(req.body?.days) || 5;
+    const result = await pruneEmptyExams({
+      days,
+      triggeredBy: req.user?.email || 'SuperAdmin Operator'
+    });
+    res.json(result);
+  } catch (error) {
+    console.error('Prune Empty Exams Error:', error);
+    res.status(500).json({ error: 'Failed to prune empty exams: ' + error.message });
+  }
+});
+
+// Export Civil & Civil & Env. Engg. Results segregated by Teacher - FACULTY OR ADMIN
+const { exportCivilResults } = require('../exportCivilResults');
+router.get('/export-civil-results', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: Faculty or Admin access required.' });
+  }
+
+  try {
+    const result = await exportCivilResults();
+    res.json(result);
+  } catch (error) {
+    console.error('Export Civil Results Error:', error);
+    res.status(500).json({ error: 'Failed to export Civil results: ' + error.message });
   }
 });
 
@@ -1078,23 +1133,25 @@ router.get('/audit-logs', verifyToken, async (req, res) => {
 
 // ── Broadcast Notice Endpoints ──────────────────────────────────────────
 
-// GET Active Broadcast Notice (Accessible to Teachers & Admins)
+// GET Active Broadcast Notice (Accessible to Teachers & Admins; cached 60s to minimize reads)
 router.get('/broadcast-notice', async (req, res) => {
+  const defaultNotice = {
+    active: false,
+    title: '',
+    message: '',
+    severity: 'info', // 'danger' | 'warning' | 'info' | 'success'
+    targetAudience: 'all_faculty',
+    updatedAt: null,
+    updatedBy: ''
+  };
+
   try {
     if (!db) return res.status(500).json({ error: 'Database not connected' });
-    const doc = await db.collection('settings').doc('broadcast_notice').get();
-    if (doc.exists) {
-      return res.json(doc.data());
-    }
-    return res.json({
-      active: false,
-      title: '',
-      message: '',
-      severity: 'info', // 'danger' | 'warning' | 'info' | 'success'
-      targetAudience: 'all_faculty',
-      updatedAt: null,
-      updatedBy: ''
+    const notice = await getOrSetCache('settings:broadcast_notice', 60, async () => {
+      const doc = await db.collection('settings').doc('broadcast_notice').get();
+      return doc.exists ? doc.data() : defaultNotice;
     });
+    return res.json(notice || defaultNotice);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1121,6 +1178,7 @@ router.post('/broadcast-notice', verifyToken, async (req, res) => {
     };
 
     await db.collection('settings').doc('broadcast_notice').set(payload, { merge: true });
+    await invalidateCache('settings:broadcast_notice');
 
     // Also record in audit log
     try {

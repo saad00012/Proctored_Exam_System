@@ -4,6 +4,8 @@ import API_BASE_URL from '../config';
 import { parseApiResponse } from '../utils/api';
 import { exportStyledExcelGradeSheet, printCollegeGradeSheet } from '../utils/gradeSheetExporter';
 
+const CLOUD_BACKEND_URL = 'https://proctored-exam-system-3z35.onrender.com';
+
 export default function ArchiveVault() {
   const { getAuthToken, departments = [], user } = useApp();
 
@@ -21,21 +23,26 @@ export default function ArchiveVault() {
   const [totalPages, setTotalPages] = useState(1);
   const [debugLog, setDebugLog] = useState({ status: 'Initializing...', url: '', time: '' });
 
-  // Backend target switcher (defaults to local backend if on localhost/LAN)
+  // Sub-Tab Navigation: 'browse' (records & answer sheets) vs 'operations' (backup & pruning tools)
+  const [activeSubTab, setActiveSubTab] = useState('browse');
+
+  // Backend target switcher (defaults to saved target, or API_BASE_URL / CLOUD_BACKEND_URL)
   const [activeBackend, setActiveBackend] = useState(() => {
     const saved = localStorage.getItem('archive_backend_target');
-    if (saved && (saved.includes('localhost') || saved.includes('127.0.0.1') || saved.includes('192.168.'))) {
+    if (saved && (saved.includes('localhost') || saved.includes('127.0.0.1') || saved.includes('192.168.') || saved.includes('onrender.com'))) {
       return saved;
     }
-    return API_BASE_URL;
+    return API_BASE_URL || CLOUD_BACKEND_URL;
   });
 
   const toggleBackend = () => {
     const next = activeBackend.includes('localhost') || activeBackend.includes('127.0.0.1') || activeBackend.includes('192.168.')
-      ? 'https://proctored-exam-system-3z35.onrender.com'
+      ? CLOUD_BACKEND_URL
       : API_BASE_URL;
     setActiveBackend(next);
     localStorage.setItem('archive_backend_target', next);
+    fetchStats(next);
+    fetchAttempts(1, next);
   };
 
   // Filters
@@ -49,7 +56,8 @@ export default function ArchiveVault() {
   const [detailsLoading, setDetailsLoading] = useState(false);
 
   // 1. Fetch Stats
-  const fetchStats = useCallback(async () => {
+  const fetchStats = useCallback(async (overrideBackend) => {
+    const targetBackend = overrideBackend || activeBackend;
     try {
       let token = await getAuthTokenRef.current();
       if (!token) {
@@ -58,23 +66,40 @@ export default function ArchiveVault() {
       }
       if (!token) return;
 
-      const res = await fetch(`${activeBackend}/admin/archive/stats`, {
+      const res = await fetch(`${targetBackend}/admin/archive/stats`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
         const data = await parseApiResponse(res);
         setStats(data);
+        return;
       }
     } catch (e) {
-      console.warn('Failed to load archive stats:', e);
+      console.warn('Failed to load archive stats from', targetBackend, e);
+      // Auto-failover if target was local and cloud is available
+      if ((targetBackend.includes('localhost') || targetBackend.includes('127.0.0.1')) && targetBackend !== CLOUD_BACKEND_URL) {
+        try {
+          let token = await getAuthTokenRef.current();
+          const cloudRes = await fetch(`${CLOUD_BACKEND_URL}/admin/archive/stats`, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (cloudRes.ok) {
+            const data = await parseApiResponse(cloudRes);
+            setStats(data);
+            setActiveBackend(CLOUD_BACKEND_URL);
+            localStorage.setItem('archive_backend_target', CLOUD_BACKEND_URL);
+          }
+        } catch (_) {}
+      }
     }
   }, [activeBackend]);
 
-  // 2. Fetch Archived Attempts
-  const fetchAttempts = useCallback(async (targetPage = 1) => {
+  // 2. Fetch Archived Attempts with Auto-Failover to Cloud
+  const fetchAttempts = useCallback(async (targetPage = 1, overrideBackend) => {
     setLoading(true);
     setSearchError(null);
-    const queryUrl = `${activeBackend}/admin/archive/attempts?search=${encodeURIComponent((search || '').trim())}&department=${encodeURIComponent(selectedDept)}&semester=${encodeURIComponent(selectedSemester)}&page=${targetPage}&limit=25`;
+    const targetBackend = overrideBackend || activeBackend;
+    const queryUrl = `${targetBackend}/admin/archive/attempts?search=${encodeURIComponent((search || '').trim())}&department=${encodeURIComponent(selectedDept)}&semester=${encodeURIComponent(selectedSemester)}&page=${targetPage}&limit=25`;
     setDebugLog({ status: '⏳ Fetching from backend...', url: queryUrl, time: new Date().toLocaleTimeString() });
 
     try {
@@ -111,12 +136,40 @@ export default function ArchiveVault() {
       setPage(data.page || 1);
       setTotalPages(data.totalPages || 1);
     } catch (e) {
-      console.error('Failed to load archived attempts:', e);
-      if (activeBackend !== API_BASE_URL) {
-        console.warn('Failing over from remote target to local API_BASE_URL...');
-        setActiveBackend(API_BASE_URL);
-        localStorage.setItem('archive_backend_target', API_BASE_URL);
+      console.error('Failed to load archived attempts from', targetBackend, e);
+
+      // Auto-failover: If local backend failed with a network error, try Render Cloud automatically
+      const isNetworkError = e.message.includes('Failed to fetch') || e.message.includes('NetworkError') || e.name === 'TypeError';
+      if (isNetworkError && (targetBackend.includes('localhost') || targetBackend.includes('127.0.0.1')) && targetBackend !== CLOUD_BACKEND_URL) {
+        console.warn(`Local backend unreachable (${targetBackend}). Auto-failing over to Render cloud (${CLOUD_BACKEND_URL})...`);
+        const fallbackUrl = `${CLOUD_BACKEND_URL}/admin/archive/attempts?search=${encodeURIComponent((search || '').trim())}&department=${encodeURIComponent(selectedDept)}&semester=${encodeURIComponent(selectedSemester)}&page=${targetPage}&limit=25`;
+        try {
+          let token = await getAuthTokenRef.current();
+          const fallbackRes = await fetch(fallbackUrl, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (fallbackRes.ok) {
+            const data = await fallbackRes.json();
+            setActiveBackend(CLOUD_BACKEND_URL);
+            localStorage.setItem('archive_backend_target', CLOUD_BACKEND_URL);
+            setAttempts(data.attempts || []);
+            setTotalCount(data.total || 0);
+            setPage(data.page || 1);
+            setTotalPages(data.totalPages || 1);
+            setDebugLog({ 
+              status: `✅ Auto-switched to Cloud (Render) — Found ${data.total} records`, 
+              url: fallbackUrl, 
+              time: new Date().toLocaleTimeString() 
+            });
+            setSearchError(null);
+            fetchStats(CLOUD_BACKEND_URL);
+            return;
+          }
+        } catch (fallbackErr) {
+          console.error('Cloud fallback failed too:', fallbackErr);
+        }
       }
+
       setDebugLog({ status: `❌ Error: ${e.message}`, url: queryUrl, time: new Date().toLocaleTimeString() });
       setSearchError(e.message || 'Failed to search archive.');
       setAttempts([]);
@@ -124,7 +177,7 @@ export default function ArchiveVault() {
     } finally {
       setLoading(false);
     }
-  }, [search, selectedDept, selectedSemester, activeBackend]);
+  }, [search, selectedDept, selectedSemester, activeBackend, fetchStats]);
 
   useEffect(() => {
     fetchStats();
@@ -144,12 +197,19 @@ export default function ArchiveVault() {
     setAttemptDetails(null);
     try {
       const token = await getAuthToken();
-      const res = await fetch(`${API_BASE_URL}/admin/archive/attempt/${attemptId}`, {
+      let res = await fetch(`${activeBackend}/admin/archive/attempt/${attemptId}`, {
         headers: { Authorization: `Bearer ${token}` }
       });
+      if (!res.ok && activeBackend !== CLOUD_BACKEND_URL) {
+        res = await fetch(`${CLOUD_BACKEND_URL}/admin/archive/attempt/${attemptId}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      }
       if (res.ok) {
         const data = await parseApiResponse(res);
         setAttemptDetails(data);
+      } else {
+        throw new Error('Failed to load attempt details from archive');
       }
     } catch (e) {
       alert('Error fetching attempt details: ' + e.message);
@@ -167,9 +227,14 @@ export default function ArchiveVault() {
         department: selectedDept,
         semester: selectedSemester
       });
-      const res = await fetch(`${API_BASE_URL}/admin/archive/export-csv?${params.toString()}`, {
+      let res = await fetch(`${activeBackend}/admin/archive/export-csv?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` }
       });
+      if (!res.ok && activeBackend !== CLOUD_BACKEND_URL) {
+        res = await fetch(`${CLOUD_BACKEND_URL}/admin/archive/export-csv?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      }
       if (res.ok) {
         const blob = await res.blob();
         const url = window.URL.createObjectURL(blob);
@@ -179,17 +244,153 @@ export default function ArchiveVault() {
         document.body.appendChild(a);
         a.click();
         a.remove();
+      } else {
+        throw new Error('Server returned an error generating CSV');
       }
     } catch (e) {
       alert('Failed to download CSV: ' + e.message);
     }
   };
 
+  // State for Vault Operation Loaders
   const [pruneLoading, setPruneLoading] = useState(false);
   const [mirrorLoading, setMirrorLoading] = useState(false);
   const [backupTodayLoading, setBackupTodayLoading] = useState(false);
   const [backupAllLoading, setBackupAllLoading] = useState(false);
   const [backupAndPruneLoading, setBackupAndPruneLoading] = useState(false);
+  const [pruneOldPapersLoading, setPruneOldPapersLoading] = useState(false);
+  const [pruneEmptyExamsLoading, setPruneEmptyExamsLoading] = useState(false);
+
+  const handlePruneEmptyExams = async () => {
+    try {
+      setPruneEmptyExamsLoading(true);
+      const token = await getAuthTokenRef.current();
+
+      const prevRes = await fetch(`${activeBackend}/admin/database/prune-empty-exams-preview?days=5`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!prevRes.ok) throw new Error('Failed to fetch empty exams preview from server');
+      const prev = await prevRes.json();
+
+      if (prev.emptyExamsToPruneCount === 0) {
+        alert('✅ No empty exam templates older than 5 days found in Firebase. Nothing to remove.');
+        setPruneEmptyExamsLoading(false);
+        return;
+      }
+
+      const confirmed = window.confirm(
+        `⚠️ CONFIRMATION: Remove Empty Exam Templates Older Than 5 Days from Firebase?\n\n` +
+        `Cutoff Date: Before ${new Date(prev.cutoffDate).toLocaleString('en-IN')}\n\n` +
+        `📋 Targeted for Removal from Live Firebase:\n` +
+        `• Empty Exam Templates to Remove: ${prev.emptyExamsToPruneCount} (out of ${prev.totalLiveExams} total exams)\n` +
+        `  (These are past exams from October whose question paper sets are already 0)\n\n` +
+        `✅ PRESERVED IN LIVE FIREBASE:\n` +
+        `• Recent / Active Exams (<5 days or has sets): ${prev.examsToPreserveCount}\n` +
+        `• All User Accounts & Logins (Untouched)\n` +
+        `• System Settings & Policies (Untouched)\n\n` +
+        `☁️ Supabase Cloud Verification: ${prev.supabaseArchiveVerified}\n` +
+        `(${prev.supabaseArchivedExams} master exams archived permanently in Supabase)\n\n` +
+        `Are you sure you want to remove these empty exam templates from Firebase?`
+      );
+
+      if (!confirmed) {
+        setPruneEmptyExamsLoading(false);
+        return;
+      }
+
+      const res = await fetch(`${activeBackend}/admin/database/prune-empty-exams`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ days: 5 })
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Pruning empty exams failed');
+
+      alert(
+        `🎉 Empty Exam Templates Successfully Removed!\n\n` +
+        `🗑️ Removed from Live Firebase:\n` +
+        `• Empty Exam Templates: ${data.deletedExams}\n\n` +
+        `✅ Preserved in Live Firebase:\n` +
+        `• Active / Recent Exams: ${data.preservedExams}\n` +
+        `• All User Accounts & Settings remain 100% active.`
+      );
+
+      fetchStats();
+      fetchAttempts(1);
+    } catch (err) {
+      alert('Prune Empty Exams Error: ' + err.message);
+    } finally {
+      setPruneEmptyExamsLoading(false);
+    }
+  };
+
+  const handlePruneOldQuestionPapers = async () => {
+    try {
+      setPruneOldPapersLoading(true);
+      const token = await getAuthTokenRef.current();
+
+      const prevRes = await fetch(`${activeBackend}/admin/database/prune-old-papers-preview?days=5`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!prevRes.ok) throw new Error('Failed to fetch preview from server');
+      const prev = await prevRes.json();
+
+      const confirmed = window.confirm(
+        `⚠️ CONFIRMATION: Remove Question Papers Older than 5 Days from Firebase?\n\n` +
+        `Cutoff Date: Before ${new Date(prev.cutoffDate).toLocaleString('en-IN')}\n\n` +
+        `📋 Targeted for Removal from Live Firebase:\n` +
+        `• Question Papers to Remove: ${prev.papersToPruneCount} (out of ${prev.totalLivePapers})\n` +
+        `• Associated Questions to Remove: ${prev.questionsToPruneCount} (out of ${prev.totalLiveQuestions})\n\n` +
+        `✅ PRESERVED IN LIVE FIREBASE:\n` +
+        `• Recent / Active Papers (<5 days): ${prev.papersToPreserveCount}\n` +
+        `• Recent Questions: ${prev.questionsToPreserveCount}\n` +
+        `• All 1,059+ Student & Faculty User Accounts (Untouched)\n` +
+        `• System Settings & Policies (Untouched)\n\n` +
+        `☁️ Supabase Cloud Verification: ${prev.supabaseArchiveVerified?.status}\n` +
+        `(${prev.supabaseArchiveVerified?.archivedPapers} papers and ${prev.supabaseArchiveVerified?.archivedQuestions} questions archived in Supabase)\n\n` +
+        `Are you sure you want to proceed with pruning?`
+      );
+
+      if (!confirmed) {
+        setPruneOldPapersLoading(false);
+        return;
+      }
+
+      const res = await fetch(`${activeBackend}/admin/database/prune-old-papers`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ days: 5 })
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Pruning failed');
+
+      alert(
+        `🎉 Question Papers Successfully Pruned!\n\n` +
+        `🗑️ Removed from Live Firebase:\n` +
+        `• Question Papers: ${data.deletedPapers}\n` +
+        `• Questions: ${data.deletedQuestions}\n\n` +
+        `✅ Preserved in Live Firebase:\n` +
+        `• Recent Papers (<5 days): ${data.preservedPapers}\n` +
+        `• Recent Questions: ${data.preservedQuestions}\n` +
+        `• All User Accounts & Settings remain 100% active.`
+      );
+
+      fetchStats();
+      fetchAttempts(1);
+    } catch (err) {
+      alert('Pruning Error: ' + err.message);
+    } finally {
+      setPruneOldPapersLoading(false);
+    }
+  };
 
   const handleBackupAndPruneExamData = async () => {
     const confirmed = window.confirm(
@@ -483,428 +684,762 @@ export default function ArchiveVault() {
 
   return (
     <div className="fade-in" style={{ textAlign: 'left' }}>
-      {/* Page Header */}
-      <div className="flex-between" style={{ marginBottom: '1.5rem', flexWrap: 'wrap', gap: '1rem', alignItems: 'center' }}>
+      {/* ── Page Header & Connection Indicator ── */}
+      <div className="flex-between" style={{ marginBottom: '1.25rem', flexWrap: 'wrap', gap: '1rem', alignItems: 'center' }}>
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-            <h2 className="gradient-text" style={{ fontSize: '1.85rem', margin: 0 }}>🏛️ Academic Archive Vault</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+            <h2 className="gradient-text" style={{ fontSize: '1.85rem', margin: 0, fontWeight: 800 }}>
+              🏛️ Academic Archive Vault
+            </h2>
             <span className="badge badge-info" style={{ fontSize: '0.75rem', fontWeight: 700 }}>Supabase Cold Tier</span>
+            <span className="badge badge-success" style={{ fontSize: '0.75rem', fontWeight: 700 }}>0 Firestore Reads</span>
           </div>
-          <p style={{ color: 'var(--text-muted)', fontSize: '0.88rem', marginTop: '0.35rem' }}>
-            Permanent cloud relational archive. Inspect full answer sheets, question-by-question choices, and past scorecards with zero Firestore read charges.
+          <p style={{ color: 'var(--text-muted)', fontSize: '0.88rem', marginTop: '0.35rem', marginBottom: 0 }}>
+            Permanent cloud relational archive. Query past exams, student scorecards, and full question-by-question answer sheets without consuming Firestore read quotas.
           </p>
         </div>
-        <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'center' }}>
-          <button
-            onClick={handleBackupAndSendAll}
-            disabled={backupAllLoading}
-            className="btn"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.5rem',
-              padding: '0.5rem 1rem',
-              fontWeight: 700,
-              background: 'linear-gradient(135deg, #ec4899, #8b5cf6)',
-              color: '#ffffff',
-              border: 'none',
-              boxShadow: '0 4px 12px rgba(236, 72, 153, 0.35)'
-            }}
-            title="Complete 100% backup of all Firebase collections to local disk and Supabase PostgreSQL"
-          >
-            {backupAllLoading ? '⏳ Backing up & Sending...' : '🌟 Backup & Send ALL to Supabase'}
-          </button>
-          <button
-            onClick={handleBackupAndPruneExamData}
-            disabled={backupAndPruneLoading}
-            className="btn"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.5rem',
-              padding: '0.5rem 1rem',
-              fontWeight: 700,
-              background: 'linear-gradient(135deg, #ef4444, #b91c1c)',
-              color: '#ffffff',
-              border: 'none',
-              boxShadow: '0 4px 12px rgba(239, 68, 68, 0.35)'
-            }}
-            title="Backup everything to Supabase & disk, then purge past exams, papers, questions, attempts, and violations from Firebase"
-          >
-            {backupAndPruneLoading ? '⏳ Backing up & Purging...' : '🗑️ Backup to Supabase & Remove from Firebase'}
-          </button>
-          <button
-            onClick={handleBackupToday}
-            disabled={backupTodayLoading}
-            className="btn"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.5rem',
-              padding: '0.5rem 1rem',
-              fontWeight: 700,
-              background: 'linear-gradient(135deg, #6366f1, #4f46e5)',
-              color: '#ffffff',
-              border: 'none',
-              boxShadow: '0 4px 12px rgba(99, 102, 241, 0.35)'
-            }}
-            title="Backup today's 3 PM exam, papers, questions, attempts, and user modifications without deleting anything"
-          >
-            {backupTodayLoading ? '⏳ Backing up...' : "☁️ Backup Today's Exam & Modifications"}
-          </button>
-          <button
-            onClick={handleDailyResetAndArchive}
-            disabled={pruneLoading}
-            className="btn btn-primary"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem 1rem', fontWeight: 600, background: 'linear-gradient(135deg, #10b981, #059669)', border: 'none' }}
-            title="Transfer today's completed attempts to Supabase and reset Firebase attempts & violations to 0"
-          >
-            {pruneLoading ? '⏳ Archiving...' : '📦 Archive Today & Reset Firebase (6 PM Flow)'}
-          </button>
-          <button
-            onClick={handleSystemMirror}
-            disabled={mirrorLoading}
-            className="btn btn-secondary"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem 1rem', fontWeight: 600 }}
-            title="Mirror all Users, Settings, Allowed Domains, and Audit Logs to Supabase"
-          >
-            {mirrorLoading ? '⏳ Mirroring...' : '🔄 Mirror System to Supabase'}
-          </button>
-          <button
-            onClick={handleExportStyledExcel}
-            className="btn btn-secondary"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem 1rem', fontWeight: 600, color: '#10b981', borderColor: 'rgba(16,185,129,0.4)' }}
-            title="Export official DNYANSHREE styled Excel grade sheet (.xlsx) from Supabase data"
-          >
-            📊 Export Official Excel (.xlsx)
-          </button>
-          <button
-            onClick={handlePrintOfficialPDF}
-            className="btn btn-secondary"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem 1rem', fontWeight: 600, color: '#3b82f6', borderColor: 'rgba(59,130,246,0.4)' }}
-            title="Generate print-ready / PDF official college grade sheet from Supabase data"
-          >
-            🖨️ Print / Save PDF
-          </button>
-          <button
-            onClick={handleExportCSV}
-            className="btn btn-secondary"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem 1.1rem', fontWeight: 600 }}
-          >
-            📥 Export CSV
-          </button>
-        </div>
-      </div>
 
-      {/* Top Stat Cards */}
-      <div className="grid-cols-1-4" style={{ marginBottom: '1.75rem' }}>
-        <div className="stat-card">
-          <div className="flex-between">
-            <span className="stat-label">Archived Submissions</span>
-            <span className="badge badge-success">Permanent</span>
+        {/* Compact Backend Connection Pill */}
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '0.55rem',
+          background: 'rgba(255,255,255,0.04)',
+          border: '1px solid var(--border-color, #334155)',
+          padding: '0.4rem 0.8rem',
+          borderRadius: '10px'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem' }}>
+            <span style={{
+              display: 'inline-block',
+              width: '8px',
+              height: '8px',
+              borderRadius: '50%',
+              background: debugLog.status.includes('200') || debugLog.status.includes('Auto-switched') ? '#10b981' : (debugLog.status.includes('Error') ? '#ef4444' : '#f59e0b')
+            }} />
+            <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
+              {activeBackend.includes('localhost') ? '💻 Localhost (:5000)' : '☁️ Cloud (Render)'}
+            </span>
           </div>
-          <div className="stat-number" style={{ color: '#10b981' }}>
-            {stats ? stats.totalAttempts.toLocaleString() : '7,247'}
-          </div>
-          <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>Total student exam attempts</p>
-        </div>
-
-        <div className="stat-card">
-          <div className="flex-between">
-            <span className="stat-label">Archived Question Bank</span>
-            <span className="badge badge-info">Indexed</span>
-          </div>
-          <div className="stat-number" style={{ color: 'var(--primary)' }}>
-            {stats ? stats.totalQuestions.toLocaleString() : '6,168'}
-          </div>
-          <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>Complete question repository</p>
-        </div>
-
-        <div className="stat-card">
-          <div className="flex-between">
-            <span className="stat-label">Conducted Papers</span>
-            <span className="badge badge-neutral">Sets A–D</span>
-          </div>
-          <div className="stat-number" style={{ color: '#8b5cf6' }}>
-            {stats ? stats.totalPapers.toLocaleString() : '629'}
-          </div>
-          <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>Across {stats ? stats.totalExams : '171'} master exams</p>
-        </div>
-
-        <div className="stat-card">
-          <div className="flex-between">
-            <span className="stat-label">Proctoring Telemetry</span>
-            <span className="badge badge-warning">Logged</span>
-          </div>
-          <div className="stat-number" style={{ color: '#f59e0b' }}>
-            {stats ? stats.totalViolations.toLocaleString() : '990'}
-          </div>
-          <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>Recorded security incidents</p>
-        </div>
-      </div>
-
-      {/* Live Connection Diagnostics */}
-      <div style={{
-        background: 'rgba(0,0,0,0.25)',
-        border: '1px solid var(--border-color, #334155)',
-        padding: '0.6rem 1rem',
-        borderRadius: '8px',
-        marginBottom: '1rem',
-        fontSize: '0.78rem',
-        display: 'flex',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        gap: '0.5rem',
-        color: 'var(--text-secondary)'
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-          <span style={{ fontWeight: 600 }}>📡 API Target:</span>
-          <span style={{ padding: '0.15rem 0.5rem', borderRadius: '4px', background: 'rgba(255,255,255,0.08)', fontWeight: 600 }}>
-            {activeBackend}
-          </span>
-          <span style={{ color: debugLog.status.includes('200') ? '#10b981' : (debugLog.status.includes('Error') ? '#ef4444' : '#f59e0b') }}>
-            {debugLog.status}
-          </span>
-          {debugLog.time && <span style={{ color: 'var(--text-muted)' }}>({debugLog.time})</span>}
-        </div>
-        <div style={{ display: 'flex', gap: '0.5rem' }}>
           <button
             type="button"
             onClick={toggleBackend}
             className="btn btn-secondary"
-            style={{ fontSize: '0.74rem', padding: '0.2rem 0.6rem' }}
+            style={{ fontSize: '0.74rem', padding: '0.2rem 0.55rem', fontWeight: 600 }}
+            title={`Currently targeting: ${activeBackend}. Click to switch between Local and Render Cloud.`}
           >
-            🔀 Switch to {activeBackend.includes('localhost') ? 'Cloud (Render)' : 'Localhost (:5000)'}
+            🔀 Switch
           </button>
-          <button 
-            type="button" 
-            onClick={() => fetchAttempts(1)} 
-            className="btn btn-secondary" 
-            style={{ fontSize: '0.74rem', padding: '0.2rem 0.6rem' }}
-          >
-            ⚡ Force Query Now
-          </button>
-        </div>
-      </div>
-
-      {/* Search & Filter Toolbar */}
-      <div style={{
-        display: 'flex',
-        flexWrap: 'wrap',
-        gap: '0.85rem',
-        marginBottom: '1.5rem',
-        alignItems: 'center',
-        background: 'var(--card-bg, #1e293b)',
-        padding: '1rem',
-        borderRadius: '12px',
-        border: '1px solid var(--border-color, #334155)'
-      }}>
-        <div style={{ flex: '1 1 240px', minWidth: '220px', display: 'flex', gap: '0.4rem' }}>
-          <input
-            type="text"
-            className="input-field"
-            placeholder="🔍 Search PRN, student name, or exam..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                fetchAttempts(1);
-              }
-            }}
-            style={{ width: '100%' }}
-          />
           <button
             type="button"
-            onClick={() => fetchAttempts(1)}
+            onClick={() => { fetchStats(); fetchAttempts(page); }}
             className="btn btn-secondary"
-            style={{ padding: '0.4rem 0.8rem', fontSize: '0.82rem', whiteSpace: 'nowrap' }}
+            style={{ fontSize: '0.74rem', padding: '0.2rem 0.55rem' }}
+            title="Re-query / Ping Backend"
           >
-            Search
+            ⚡
+          </button>
+        </div>
+      </div>
+
+      {/* ── Sub-Tab Navigation Bar & Action Placement ── */}
+      <div style={{
+        display: 'flex',
+        gap: '0.5rem',
+        marginBottom: '1.5rem',
+        borderBottom: '1px solid var(--border-color, #334155)',
+        paddingBottom: '0.75rem',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        flexWrap: 'wrap'
+      }}>
+        {/* Navigation Tabs */}
+        <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('browse')}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              padding: '0.55rem 1.25rem',
+              borderRadius: '8px',
+              fontWeight: 600,
+              fontSize: '0.88rem',
+              cursor: 'pointer',
+              border: 'none',
+              background: activeSubTab === 'browse' ? 'var(--primary, #6366f1)' : 'rgba(255,255,255,0.05)',
+              color: activeSubTab === 'browse' ? '#ffffff' : 'var(--text-secondary, #94a3b8)',
+              transition: 'all 0.2s'
+            }}
+          >
+            <span>🔍</span> Browse Records &amp; Scorecards
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('operations')}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              padding: '0.55rem 1.25rem',
+              borderRadius: '8px',
+              fontWeight: 600,
+              fontSize: '0.88rem',
+              cursor: 'pointer',
+              border: 'none',
+              background: activeSubTab === 'operations' ? 'var(--primary, #6366f1)' : 'rgba(255,255,255,0.05)',
+              color: activeSubTab === 'operations' ? '#ffffff' : 'var(--text-secondary, #94a3b8)',
+              transition: 'all 0.2s'
+            }}
+          >
+            <span>⚡</span> Cloud Vault Operations &amp; Sync
+            <span style={{
+              padding: '0.15rem 0.5rem',
+              borderRadius: '12px',
+              fontSize: '0.72rem',
+              background: activeSubTab === 'operations' ? 'rgba(255,255,255,0.25)' : 'rgba(99,102,241,0.2)',
+              color: activeSubTab === 'operations' ? '#ffffff' : '#818cf8',
+              fontWeight: 700
+            }}>
+              7 Tools
+            </span>
           </button>
         </div>
 
-        <div style={{ minWidth: '180px' }}>
-          <select
-            className="input-field"
-            value={selectedDept}
-            onChange={(e) => setSelectedDept(e.target.value)}
-            style={{ width: '100%' }}
-          >
-            <option value="All">All Departments</option>
-            {departments.map((d) => (
-              <option key={d} value={d}>{d}</option>
-            ))}
-          </select>
-        </div>
-
-        <div style={{ minWidth: '140px' }}>
-          <select
-            className="input-field"
-            value={selectedSemester}
-            onChange={(e) => setSelectedSemester(e.target.value)}
-            style={{ width: '100%' }}
-          >
-            {semesters.map((s) => (
-              <option key={s} value={s}>{s}</option>
-            ))}
-          </select>
-        </div>
-
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-          {(search || selectedDept !== 'All' || selectedSemester !== 'All') && (
+        {/* Export Buttons in Header when Browsing Records */}
+        {activeSubTab === 'browse' && (
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
             <button
-              onClick={() => {
-                setSearch('');
-                setSelectedDept('All');
-                setSelectedSemester('All');
-              }}
+              onClick={handleExportStyledExcel}
               className="btn btn-secondary"
-              style={{ fontSize: '0.78rem', padding: '0.35rem 0.65rem' }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.4rem',
+                padding: '0.45rem 0.9rem',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                color: '#10b981',
+                borderColor: 'rgba(16,185,129,0.3)'
+              }}
+              title="Export official DNYANSHREE styled Excel grade sheet (.xlsx) from Supabase data"
             >
-              ✕ Reset Filters
+              <span>📊</span> Export Excel (.xlsx)
             </button>
-          )}
-          <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Found <strong>{totalCount.toLocaleString()}</strong> archived records
-          </span>
-        </div>
+            <button
+              onClick={handlePrintOfficialPDF}
+              className="btn btn-secondary"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.4rem',
+                padding: '0.45rem 0.9rem',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                color: '#3b82f6',
+                borderColor: 'rgba(59,130,246,0.3)'
+              }}
+              title="Generate print-ready / PDF official college grade sheet from Supabase data"
+            >
+              <span>🖨️</span> Print / Save PDF
+            </button>
+            <button
+              onClick={handleExportCSV}
+              className="btn btn-secondary"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.4rem',
+                padding: '0.45rem 0.9rem',
+                fontSize: '0.82rem',
+                fontWeight: 600
+              }}
+              title="Export raw CSV data"
+            >
+              <span>📥</span> Export CSV
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Results Table */}
-      <div className="table-responsive" style={{
-        background: 'var(--card-bg, #1e293b)',
-        borderRadius: '12px',
-        border: '1px solid var(--border-color, #334155)',
-        overflow: 'hidden'
-      }}>
-        <table className="data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.86rem' }}>
-          <thead>
-            <tr style={{ background: 'rgba(0,0,0,0.2)', borderBottom: '1px solid var(--border-color, #334155)', textAlign: 'left' }}>
-              <th style={{ padding: '0.85rem 1rem' }}>Student PRN</th>
-              <th style={{ padding: '0.85rem 1rem' }}>Name &amp; Dept</th>
-              <th style={{ padding: '0.85rem 1rem' }}>Exam Title</th>
-              <th style={{ padding: '0.85rem 1rem' }}>Score</th>
-              <th style={{ padding: '0.85rem 1rem' }}>Percentage</th>
-              <th style={{ padding: '0.85rem 1rem' }}>Status</th>
-              <th style={{ padding: '0.85rem 1rem' }}>Warnings</th>
-              <th style={{ padding: '0.85rem 1rem' }}>Submitted At</th>
-              <th style={{ padding: '0.85rem 1rem', textAlign: 'center' }}>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading ? (
-              <tr>
-                <td colSpan="9" style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
-                  ⏳ Searching Supabase cold archive...
-                </td>
-              </tr>
-            ) : searchError ? (
-              <tr>
-                <td colSpan="9" style={{ textAlign: 'center', padding: '2.5rem', color: '#ef4444' }}>
-                  <div style={{ marginBottom: '0.75rem', fontWeight: 600 }}>⚠️ {searchError}</div>
-                  <button 
-                    onClick={() => fetchAttempts(page)} 
-                    className="btn btn-secondary" 
-                    style={{ fontSize: '0.82rem', padding: '0.4rem 1rem' }}
-                  >
-                    🔄 Retry Search
-                  </button>
-                </td>
-              </tr>
-            ) : attempts.length === 0 ? (
-              <tr>
-                <td colSpan="9" style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
-                  No archived attempts match your filters.
-                </td>
-              </tr>
-            ) : (
-              attempts.map((att) => {
-                const isPass = (att.percentage || 0) >= 40;
-                return (
-                  <tr key={att.attempt_id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-                    <td style={{ padding: '0.75rem 1rem', fontWeight: 600, color: 'var(--primary)' }}>
-                      {att.student_prn || 'N/A'}
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem' }}>
-                      <div style={{ fontWeight: 600 }}>{att.student_name}</div>
-                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{att.department} • {att.semester}</div>
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem' }}>
-                      <div style={{ fontWeight: 500 }}>{att.exam_title || 'N/A'}</div>
-                      <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>{att.paper_title || 'N/A'}</div>
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem', fontWeight: 700 }}>
-                      {att.score !== null ? att.score : '—'} / {att.total_marks || '—'}
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem' }}>
-                      {att.percentage !== null ? (
-                        <span className={`badge ${isPass ? 'badge-success' : 'badge-danger'}`} style={{ fontWeight: 700 }}>
-                          {att.percentage}%
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--text-muted)' }}>—</span>
-                      )}
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem' }}>
-                      <span className={`badge ${att.status === 'submitted' ? 'badge-success' : 'badge-neutral'}`} style={{ fontSize: '0.74rem' }}>
-                        {att.status}
-                      </span>
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem' }}>
-                      {att.warnings > 0 ? (
-                        <span className="badge badge-warning">{att.warnings} ⚠️</span>
-                      ) : (
-                        <span style={{ color: 'var(--text-muted)' }}>0</span>
-                      )}
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      {att.submitted_at ? new Date(att.submitted_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
-                    </td>
-                    <td style={{ padding: '0.75rem 1rem', textAlign: 'center' }}>
-                      <button
-                        onClick={() => handleOpenDetails(att.attempt_id)}
-                        className="btn btn-secondary btn-sm"
-                        style={{ padding: '0.35rem 0.75rem', fontSize: '0.78rem', fontWeight: 600 }}
-                      >
-                        📄 View Paper
-                      </button>
+      {/* ════════════════════════════════════════════════════════════════════
+          VIEW 1: BROWSE RECORDS & SCORECARDS (DEFAULT)
+         ════════════════════════════════════════════════════════════════════ */}
+      {activeSubTab === 'browse' && (
+        <>
+          {/* Top Stat Cards — 4 Horizontal Columns */}
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+            gap: '1rem',
+            marginBottom: '1.5rem'
+          }}>
+            <div className="stat-card" style={{ padding: '1.1rem 1.25rem' }}>
+              <div className="flex-between">
+                <span className="stat-label">Archived Submissions</span>
+                <span className="badge badge-success">Permanent</span>
+              </div>
+              <div className="stat-number" style={{ color: '#10b981', fontSize: '1.75rem', marginTop: '0.35rem' }}>
+                {stats ? stats.totalAttempts.toLocaleString() : '7,247'}
+              </div>
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.25rem', marginBottom: 0 }}>
+                Total student exam attempts
+              </p>
+            </div>
+
+            <div className="stat-card" style={{ padding: '1.1rem 1.25rem' }}>
+              <div className="flex-between">
+                <span className="stat-label">Archived Question Bank</span>
+                <span className="badge badge-info">Indexed</span>
+              </div>
+              <div className="stat-number" style={{ color: 'var(--primary)', fontSize: '1.75rem', marginTop: '0.35rem' }}>
+                {stats ? stats.totalQuestions.toLocaleString() : '6,168'}
+              </div>
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.25rem', marginBottom: 0 }}>
+                Complete question repository
+              </p>
+            </div>
+
+            <div className="stat-card" style={{ padding: '1.1rem 1.25rem' }}>
+              <div className="flex-between">
+                <span className="stat-label">Conducted Papers</span>
+                <span className="badge badge-neutral">Sets A–D</span>
+              </div>
+              <div className="stat-number" style={{ color: '#8b5cf6', fontSize: '1.75rem', marginTop: '0.35rem' }}>
+                {stats ? stats.totalPapers.toLocaleString() : '629'}
+              </div>
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.25rem', marginBottom: 0 }}>
+                Across {stats ? stats.totalExams : '171'} master exams
+              </p>
+            </div>
+
+            <div className="stat-card" style={{ padding: '1.1rem 1.25rem' }}>
+              <div className="flex-between">
+                <span className="stat-label">Proctoring Telemetry</span>
+                <span className="badge badge-warning">Logged</span>
+              </div>
+              <div className="stat-number" style={{ color: '#f59e0b', fontSize: '1.75rem', marginTop: '0.35rem' }}>
+                {stats ? stats.totalViolations.toLocaleString() : '990'}
+              </div>
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.25rem', marginBottom: 0 }}>
+                Recorded security incidents
+              </p>
+            </div>
+          </div>
+
+          {/* Search & Filter Toolbar */}
+          <div style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '0.85rem',
+            marginBottom: '1.5rem',
+            alignItems: 'center',
+            background: 'var(--card-bg, #1e293b)',
+            padding: '1rem',
+            borderRadius: '12px',
+            border: '1px solid var(--border-color, #334155)'
+          }}>
+            <div style={{ flex: '1 1 260px', minWidth: '220px', display: 'flex', gap: '0.4rem' }}>
+              <input
+                type="text"
+                className="input-field"
+                placeholder="🔍 Search PRN, student name, or exam..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    fetchAttempts(1);
+                  }
+                }}
+                style={{ width: '100%' }}
+              />
+              <button
+                type="button"
+                onClick={() => fetchAttempts(1)}
+                className="btn btn-secondary"
+                style={{ padding: '0.4rem 0.85rem', fontSize: '0.82rem', whiteSpace: 'nowrap', fontWeight: 600 }}
+              >
+                Search
+              </button>
+            </div>
+
+            <div style={{ minWidth: '180px' }}>
+              <select
+                className="input-field"
+                value={selectedDept}
+                onChange={(e) => setSelectedDept(e.target.value)}
+                style={{ width: '100%' }}
+              >
+                <option value="All">All Departments</option>
+                {departments.map((d) => (
+                  <option key={d} value={d}>{d}</option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ minWidth: '140px' }}>
+              <select
+                className="input-field"
+                value={selectedSemester}
+                onChange={(e) => setSelectedSemester(e.target.value)}
+                style={{ width: '100%' }}
+              >
+                {semesters.map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              {(search || selectedDept !== 'All' || selectedSemester !== 'All') && (
+                <button
+                  onClick={() => {
+                    setSearch('');
+                    setSelectedDept('All');
+                    setSelectedSemester('All');
+                  }}
+                  className="btn btn-secondary"
+                  style={{ fontSize: '0.78rem', padding: '0.35rem 0.65rem' }}
+                >
+                  ✕ Reset Filters
+                </button>
+              )}
+              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                Found <strong>{totalCount.toLocaleString()}</strong> archived records
+              </span>
+            </div>
+          </div>
+
+          {/* Results Table */}
+          <div className="table-responsive" style={{
+            background: 'var(--card-bg, #1e293b)',
+            borderRadius: '12px',
+            border: '1px solid var(--border-color, #334155)',
+            overflow: 'hidden'
+          }}>
+            <table className="data-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.86rem' }}>
+              <thead>
+                <tr style={{ background: 'rgba(0,0,0,0.2)', borderBottom: '1px solid var(--border-color, #334155)', textAlign: 'left' }}>
+                  <th style={{ padding: '0.85rem 1rem' }}>Student PRN</th>
+                  <th style={{ padding: '0.85rem 1rem' }}>Name &amp; Dept</th>
+                  <th style={{ padding: '0.85rem 1rem' }}>Exam Title</th>
+                  <th style={{ padding: '0.85rem 1rem' }}>Score</th>
+                  <th style={{ padding: '0.85rem 1rem' }}>Percentage</th>
+                  <th style={{ padding: '0.85rem 1rem' }}>Status</th>
+                  <th style={{ padding: '0.85rem 1rem' }}>Warnings</th>
+                  <th style={{ padding: '0.85rem 1rem' }}>Submitted At</th>
+                  <th style={{ padding: '0.85rem 1rem', textAlign: 'center' }}>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading ? (
+                  <tr>
+                    <td colSpan="9" style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
+                      ⏳ Searching Supabase cold archive...
                     </td>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                ) : searchError ? (
+                  <tr>
+                    <td colSpan="9" style={{ textAlign: 'center', padding: '2.5rem', color: '#ef4444' }}>
+                      <div style={{ marginBottom: '0.75rem', fontWeight: 600 }}>⚠️ {searchError}</div>
+                      <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'center' }}>
+                        <button 
+                          onClick={() => fetchAttempts(page)} 
+                          className="btn btn-secondary" 
+                          style={{ fontSize: '0.82rem', padding: '0.4rem 1rem' }}
+                        >
+                          🔄 Retry Search
+                        </button>
+                        {activeBackend.includes('localhost') && (
+                          <button 
+                            onClick={() => {
+                              setActiveBackend(CLOUD_BACKEND_URL);
+                              localStorage.setItem('archive_backend_target', CLOUD_BACKEND_URL);
+                              fetchAttempts(1, CLOUD_BACKEND_URL);
+                            }} 
+                            className="btn btn-primary" 
+                            style={{ fontSize: '0.82rem', padding: '0.4rem 1rem' }}
+                          >
+                            ☁️ Switch to Cloud &amp; Retry
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ) : attempts.length === 0 ? (
+                  <tr>
+                    <td colSpan="9" style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-muted)' }}>
+                      No archived attempts match your filters.
+                    </td>
+                  </tr>
+                ) : (
+                  attempts.map((att) => {
+                    const isPass = (att.percentage || 0) >= 40;
+                    return (
+                      <tr key={att.attempt_id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                        <td style={{ padding: '0.75rem 1rem', fontWeight: 600, color: 'var(--primary)' }}>
+                          {att.student_prn || 'N/A'}
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem' }}>
+                          <div style={{ fontWeight: 600 }}>{att.student_name}</div>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{att.department} • {att.semester}</div>
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem' }}>
+                          <div style={{ fontWeight: 500 }}>{att.exam_title || 'N/A'}</div>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>{att.paper_title || 'N/A'}</div>
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem', fontWeight: 700 }}>
+                          {att.score !== null ? att.score : '—'} / {att.total_marks || '—'}
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem' }}>
+                          {att.percentage !== null ? (
+                            <span className={`badge ${isPass ? 'badge-success' : 'badge-danger'}`} style={{ fontWeight: 700 }}>
+                              {att.percentage}%
+                            </span>
+                          ) : (
+                            <span style={{ color: 'var(--text-muted)' }}>—</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem' }}>
+                          <span className={`badge ${att.status === 'submitted' ? 'badge-success' : 'badge-neutral'}`} style={{ fontSize: '0.74rem' }}>
+                            {att.status}
+                          </span>
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem' }}>
+                          {att.warnings > 0 ? (
+                            <span className="badge badge-warning">{att.warnings} ⚠️</span>
+                          ) : (
+                            <span style={{ color: 'var(--text-muted)' }}>0</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                          {att.submitted_at ? new Date(att.submitted_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
+                        </td>
+                        <td style={{ padding: '0.75rem 1rem', textAlign: 'center' }}>
+                          <button
+                            onClick={() => handleOpenDetails(att.attempt_id)}
+                            className="btn btn-secondary btn-sm"
+                            style={{ padding: '0.35rem 0.75rem', fontSize: '0.78rem', fontWeight: 600 }}
+                          >
+                            📄 View Paper
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
 
-      {/* Pagination Controls */}
-      {totalPages > 1 && (
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1.25rem' }}>
-          <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-            Page {page} of {totalPages}
-          </span>
-          <div style={{ display: 'flex', gap: '0.5rem' }}>
-            <button
-              onClick={() => fetchAttempts(page - 1)}
-              disabled={page <= 1}
-              className="btn btn-secondary btn-sm"
-            >
-              ◀ Previous
-            </button>
-            <button
-              onClick={() => fetchAttempts(page + 1)}
-              disabled={page >= totalPages}
-              className="btn btn-secondary btn-sm"
-            >
-              Next ▶
-            </button>
+          {/* Pagination Controls */}
+          {totalPages > 1 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '1.25rem' }}>
+              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                Page {page} of {totalPages}
+              </span>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <button
+                  onClick={() => fetchAttempts(page - 1)}
+                  disabled={page <= 1}
+                  className="btn btn-secondary btn-sm"
+                >
+                  ◀ Previous
+                </button>
+                <button
+                  onClick={() => fetchAttempts(page + 1)}
+                  disabled={page >= totalPages}
+                  className="btn btn-secondary btn-sm"
+                >
+                  Next ▶
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ════════════════════════════════════════════════════════════════════
+          VIEW 2: CLOUD VAULT OPERATIONS & DATA SYNC (SUB-TAB)
+         ════════════════════════════════════════════════════════════════════ */}
+      {activeSubTab === 'operations' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+          {/* Info Banner */}
+          <div style={{
+            background: 'rgba(99, 102, 241, 0.08)',
+            border: '1px solid rgba(99, 102, 241, 0.25)',
+            borderRadius: '12px',
+            padding: '1rem 1.25rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '1rem',
+            flexWrap: 'wrap'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              <span style={{ fontSize: '1.5rem' }}>🛡️</span>
+              <div>
+                <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 700 }}>SuperAdmin Database &amp; Archival Control Center</h4>
+                <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  These tools sync Firebase Firestore data to Supabase PostgreSQL, create timestamped disk snapshots, and clean up past records to keep Firebase within 100% free read limits.
+                </p>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.8rem' }}>
+              <span style={{ color: 'var(--text-muted)' }}>Target:</span>
+              <span className="badge badge-neutral" style={{ fontWeight: 600 }}>{activeBackend}</span>
+            </div>
+          </div>
+
+          {/* 3 Structured Operation Cards */}
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))',
+            gap: '1.25rem'
+          }}>
+            {/* Category 1: Cloud Backup & Snapshots */}
+            <div style={{
+              background: 'var(--card-bg, #1e293b)',
+              borderRadius: '14px',
+              border: '1px solid var(--border-color, #334155)',
+              padding: '1.25rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem'
+            }}>
+              <div style={{ borderBottom: '1px solid var(--border-color, #334155)', paddingBottom: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <span>☁️</span> Cloud Backup &amp; Snapshots
+                  </h3>
+                  <span className="badge badge-info" style={{ fontSize: '0.7rem' }}>Non-Destructive</span>
+                </div>
+                <p style={{ margin: '0.35rem 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                  Safely snapshot live exams, submissions, and collections into Supabase and disk. Nothing is deleted from Firebase.
+                </p>
+              </div>
+
+              {/* Action 1: Backup Today */}
+              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Backup Today's Exam &amp; Modifications</span>
+                  <span className="badge badge-success" style={{ fontSize: '0.68rem' }}>Recommended</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Snapshots today's conducted exam, uploaded papers, questions, student attempts, and modifications into Supabase PostgreSQL.
+                </p>
+                <button
+                  onClick={handleBackupToday}
+                  disabled={backupTodayLoading}
+                  className="btn btn-primary"
+                  style={{ width: '100%', fontSize: '0.82rem', padding: '0.45rem', fontWeight: 600 }}
+                >
+                  {backupTodayLoading ? '⏳ Backing up...' : "☁️ Backup Today's Exam"}
+                </button>
+              </div>
+
+              {/* Action 2: Backup & Send ALL */}
+              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Backup &amp; Send ALL to Supabase</span>
+                  <span className="badge badge-neutral" style={{ fontSize: '0.68rem' }}>Full 100% Sync</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Complete full sync: Exams, Papers, Questions, Attempts, Violations, Users, Settings, Allowed Domains, and Audit Logs.
+                </p>
+                <button
+                  onClick={handleBackupAndSendAll}
+                  disabled={backupAllLoading}
+                  className="btn btn-secondary"
+                  style={{ width: '100%', fontSize: '0.82rem', padding: '0.45rem', fontWeight: 600, color: '#ec4899', borderColor: 'rgba(236,72,153,0.4)' }}
+                >
+                  {backupAllLoading ? '⏳ Backing up & Sending...' : '🌟 Full Backup & Send ALL'}
+                </button>
+              </div>
+
+              {/* Action 3: System Mirror */}
+              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Mirror System to Supabase</span>
+                  <span className="badge badge-neutral" style={{ fontSize: '0.68rem' }}>Config &amp; Users</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Synchronizes Users (~850+), App Policies, Institutional Domains, and Audit Logs so Supabase is an identical replica.
+                </p>
+                <button
+                  onClick={handleSystemMirror}
+                  disabled={mirrorLoading}
+                  className="btn btn-secondary"
+                  style={{ width: '100%', fontSize: '0.82rem', padding: '0.45rem', fontWeight: 600 }}
+                >
+                  {mirrorLoading ? '⏳ Mirroring...' : '🔄 Mirror System Replica'}
+                </button>
+              </div>
+            </div>
+
+            {/* Category 2: Scheduled & Daily Workflows */}
+            <div style={{
+              background: 'var(--card-bg, #1e293b)',
+              borderRadius: '14px',
+              border: '1px solid var(--border-color, #334155)',
+              padding: '1.25rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem'
+            }}>
+              <div style={{ borderBottom: '1px solid var(--border-color, #334155)', paddingBottom: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <span>📦</span> Scheduled Workflows
+                  </h3>
+                  <span className="badge badge-success" style={{ fontSize: '0.7rem' }}>Zero Quota Impact</span>
+                </div>
+                <p style={{ margin: '0.35rem 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                  Daily routines that archive completed exam results to Supabase and reset Firebase attempts to 0.
+                </p>
+              </div>
+
+              {/* Action 1: 6 PM Daily Flow */}
+              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Archive Today &amp; Reset (6 PM Flow)</span>
+                  <span className="badge badge-success" style={{ fontSize: '0.68rem' }}>Daily Reset</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Transfers completed student exam attempts &amp; violations to Supabase, verifies receipt, and safely resets live Firebase attempts back to 0.
+                </p>
+                <button
+                  onClick={handleDailyResetAndArchive}
+                  disabled={pruneLoading}
+                  className="btn"
+                  style={{
+                    width: '100%',
+                    fontSize: '0.82rem',
+                    padding: '0.45rem',
+                    fontWeight: 600,
+                    background: 'linear-gradient(135deg, #10b981, #059669)',
+                    color: '#ffffff',
+                    border: 'none'
+                  }}
+                >
+                  {pruneLoading ? '⏳ Archiving...' : '📦 Execute 6 PM Daily Archival & Reset'}
+                </button>
+              </div>
+
+              {/* Action 2: Weekly Archival & Pruning */}
+              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Weekly Archival &amp; Pruning</span>
+                  <span className="badge badge-neutral" style={{ fontSize: '0.68rem' }}>&gt;7 Days Old</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Finds all attempts and violations older than 7 days, ensures they are archived in Supabase, and purges them from Firestore.
+                </p>
+                <button
+                  onClick={handleWeeklyBackupAndPrune}
+                  disabled={pruneLoading}
+                  className="btn btn-secondary"
+                  style={{ width: '100%', fontSize: '0.82rem', padding: '0.45rem', fontWeight: 600 }}
+                >
+                  {pruneLoading ? '⏳ Archiving...' : '🗓️ Run Weekly Archival & Pruning'}
+                </button>
+              </div>
+            </div>
+
+            {/* Category 3: Safe Storage Pruning */}
+            <div style={{
+              background: 'var(--card-bg, #1e293b)',
+              borderRadius: '14px',
+              border: '1px solid var(--border-color, #334155)',
+              padding: '1.25rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '1rem'
+            }}>
+              <div style={{ borderBottom: '1px solid var(--border-color, #334155)', paddingBottom: '0.75rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    <span>🛡️</span> Safe Storage Pruning
+                  </h3>
+                  <span className="badge badge-warning" style={{ fontSize: '0.7rem' }}>Free Tier Protect</span>
+                </div>
+                <p style={{ margin: '0.35rem 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                  Prune old question papers and empty exams from live Firebase while keeping them permanently in Supabase.
+                </p>
+              </div>
+
+              {/* Action 1: Remove Papers > 5 Days Old */}
+              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Remove Papers &gt;5 Days Old</span>
+                  <span className="badge badge-neutral" style={{ fontSize: '0.68rem' }}>Clean Questions</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Safely removes question papers and questions older than 5 days from live Firebase (all preserved in Supabase).
+                </p>
+                <button
+                  onClick={handlePruneOldQuestionPapers}
+                  disabled={pruneOldPapersLoading}
+                  className="btn btn-secondary"
+                  style={{ width: '100%', fontSize: '0.82rem', padding: '0.45rem', fontWeight: 600, color: '#f59e0b', borderColor: 'rgba(245,158,11,0.4)' }}
+                >
+                  {pruneOldPapersLoading ? '⏳ Pruning Papers...' : '📄 Remove Papers >5 Days Old'}
+                </button>
+              </div>
+
+              {/* Action 2: Remove Empty Exams */}
+              <div style={{ background: 'rgba(255,255,255,0.02)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem' }}>Remove Empty Exams (0 Sets)</span>
+                  <span className="badge badge-neutral" style={{ fontSize: '0.68rem' }}>Clean Shells</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Safely removes legacy exam templates older than 5 days that have 0 question paper sets attached.
+                </p>
+                <button
+                  onClick={handlePruneEmptyExams}
+                  disabled={pruneEmptyExamsLoading}
+                  className="btn btn-secondary"
+                  style={{ width: '100%', fontSize: '0.82rem', padding: '0.45rem', fontWeight: 600, color: '#ea580c', borderColor: 'rgba(234,88,12,0.4)' }}
+                >
+                  {pruneEmptyExamsLoading ? '⏳ Pruning Empty Exams...' : '📋 Remove Empty Exams (0 Sets)'}
+                </button>
+              </div>
+
+              {/* Action 3: High-Impact Backup & Prune */}
+              <div style={{ background: 'rgba(239, 68, 68, 0.05)', padding: '0.85rem', borderRadius: '10px', border: '1px solid rgba(239, 68, 68, 0.2)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.4rem' }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.88rem', color: '#ef4444' }}>Backup &amp; Remove Exam Data</span>
+                  <span className="badge badge-danger" style={{ fontSize: '0.68rem' }}>High Impact</span>
+                </div>
+                <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', margin: '0 0 0.75rem 0' }}>
+                  Full backup to Supabase &amp; disk, then clears exams, papers, questions, attempts, and violations from Firebase (users &amp; settings intact).
+                </p>
+                <button
+                  onClick={handleBackupAndPruneExamData}
+                  disabled={backupAndPruneLoading}
+                  className="btn"
+                  style={{
+                    width: '100%',
+                    fontSize: '0.82rem',
+                    padding: '0.45rem',
+                    fontWeight: 600,
+                    background: 'linear-gradient(135deg, #ef4444, #b91c1c)',
+                    color: '#ffffff',
+                    border: 'none'
+                  }}
+                >
+                  {backupAndPruneLoading ? '⏳ Backing up & Purging...' : '🗑️ Backup to Supabase & Remove from Firebase'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Answer Sheet Detail Modal */}
+      {/* ── Modal for Viewing Full Answer Sheet Details ── */}
       {viewingAttemptId && (
         <div style={{
           position: 'fixed',

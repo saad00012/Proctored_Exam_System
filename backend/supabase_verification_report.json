@@ -1,0 +1,306 @@
+{
+  "verifiedAt": "2026-11-04T17:42:25.761Z",
+  "supabaseSummary": {
+    "totalRowsInArchivedAttempts": 13364,
+    "totalRowsWithStudentPrn": 13364,
+    "totalRowsWithScore": 11822,
+    "totalRowsWithPercentage": 11753
+  },
+  "conductedExamsVerification": {
+    "totalConductedExamsAudited": 217,
+    "fullyVerifiedInSupabase": 196,
+    "missingFromSupabase": 21,
+    "missingList": [
+      {
+        "examId": "JzP9TRn3AH4MCt7i372i",
+        "examName": "Unit Test 1 (Marathi)",
+        "subject": "Unit Test 1 (Marathi)",
+        "department": "Applied Science & Engineering",
+        "expectedParticipants": 170,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "P2RBUsPz0NVemxRHDzEi",
+        "examName": "Unit test 2 ( Marathi)",
+        "subject": "Unit test 2 ( Marathi)",
+        "department": "Applied Science & Engineering",
+        "expectedParticipants": 167,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "MAR6uI1SHl8AxdKXkVWa",
+        "examName": "Unit 1 Examination (LCSM)",
+        "subject": "Life of Chhatrapati Shivaji Maharaj - Unit 1 Examination (LCSM)",
+        "department": "Computer Science & Engineering",
+        "expectedParticipants": 131,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "dRCwjaWGZS63aN4DPl10",
+        "examName": "Unit test 2 (LCSM)",
+        "subject": "Life of Chhatrapati Shivaji maharaj - Unit test 2 (LCSM)",
+        "department": "Computer Science & Engineering",
+        "expectedParticipants": 126,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "3l5FSkG0XEi0DD4NSWAR",
+        "examName": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+        "subject": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+        "department": "Computer Science & Engineering",
+        "expectedParticipants": 125,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "bNbP4GgicCIloRBKhrnc",
+        "examName": "Unit Test - I",
+        "subject": "Engineering Mechanics (26ASESC204) - Unit Test - I",
+        "department": "Applied Science & Engineering",
+        "expectedParticipants": 115,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "t2nAFApclPX3ArA5BeiA",
+        "examName": "Unit Test - I",
+        "subject": "Design Thinking (26ASVSC210) - Unit Test - I",
+        "department": "Applied Science & Engineering",
+        "expectedParticipants": 115,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "4kszJ2aZ2XWdK2MtbAsa",
+        "examName": "Unit Test 3",
+        "subject": "Universal Human Values II - Unit Test 3",
+        "department": "Electronics & Telecommunication Engineering",
+        "expectedParticipants": 64,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "IsizNANlmXbTdQaHsprS",
+        "examName": "Unit Test 3",
+        "subject": "Employability & skill Development - Unit Test 3",
+        "department": "Electronics & Telecommunication Engineering",
+        "expectedParticipants": 58,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "VncJM14LrGWwEWtPXWxT",
+        "examName": "Unit-1",
+        "subject": "BEE - Unit-1",
+        "department": "Applied Science & Engineering",
+        "expectedParticipants": 57,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "72bJJNovhEY6gIjngCWe",
+        "examName": "Unit Test-III",
+        "subject": "Object Oriented Programming ETC",
+        "department": "Electronics & Telecommunication Engineering",
+        "expectedParticipants": 52,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "bl5Gje7qhDmqEkBKZeaY",
+        "examName": "Unit test 1",
+        "subject": "Engineering mathematics lll - Unit test 1",
+        "department": "Mechanical & Mechatronics Engineering",
+        "expectedParticipants": 34,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "gvNR3mbuLgveXPYkjcYO",
+        "examName": "MODULE 2",
+        "subject": "MODERN INDIAN LANGUAGE- MARATHI - MODULE 2",
+        "department": "Civil & Environmental Engineering",
+        "expectedParticipants": 28,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "H80DPUQolSM7sSbXU1t5",
+        "examName": "Surveying MCQ - Module 3(CO3) - Part 2",
+        "subject": "Surveying MCQ - Module 3(CO3) - Part 2",
+        "department": "Civil & Environmental Engineering",
+        "expectedParticipants": 26,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "Y2FN31ZSNCCpUgf71CZB",
+        "examName": "Module 3 Test",
+        "subject": "Environmental Impact Assessment - Module 3 Test",
+        "department": "Civil & Environmental Engineering",
+        "expectedParticipants": 23,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "dJLIYY6BkDjIM8NZK9Vs",
+        "examName": "Module 3 test",
+        "subject": "Mechanics of solids - Module 2 test",
+        "department": "Civil & Environmental Engineering",
+        "expectedParticipants": 22,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "FhtdZk12Nuid0V0JZ4ni",
+        "examName": "Unit 3 Examination_GTE",
+        "subject": "GEOTECHNICAL ENGINEERING - Unit 3 Examination_GTE",
+        "department": "Civil Engineering",
+        "expectedParticipants": 20,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "eNjK9auWdizjkVLG681o",
+        "examName": "MODULE 3",
+        "subject": "MODERN INDIAN LANGUAGE - MARATHI - MODULE 3",
+        "department": "Civil & Environmental Engineering",
+        "expectedParticipants": 13,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "ZACpNI4g1KSZLnCAKwt6",
+        "examName": "Unit Test 3_Mechatronics",
+        "subject": "Unit Test 3_Mechatronics",
+        "department": "Mechanical Engineering",
+        "expectedParticipants": 8,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "hssMIrGpCBz9Z5Jp000Y",
+        "examName": "Module_ 3",
+        "subject": "Proffetional Practice - Module_ 3",
+        "department": "Civil Engineering",
+        "expectedParticipants": 7,
+        "foundInSupabase": 0
+      },
+      {
+        "examId": "Kepc3AR7cPgd5dMjIyt5",
+        "examName": "Unit No. 3",
+        "subject": "Entrepreneurship Development - Unit No. 3",
+        "department": "Mechanical Engineering",
+        "expectedParticipants": 4,
+        "foundInSupabase": 0
+      }
+    ]
+  },
+  "sampleVerifiedAnswerSheets": [
+    {
+      "attemptId": "wq9lXyfsMwQRGzf6gJHjnDv3b7N2_BJ3hXtpbBXgck0ICdcJ6",
+      "studentName": "sahil Ramchandra Mahangade ",
+      "prn": "2506797111922003",
+      "exam": "Proctored Test 2 (MDM - Proctored Test 2)",
+      "paper": "Set C",
+      "score": "9 / 10 (90%)",
+      "status": "submitted",
+      "answersCount": 10,
+      "sampleAnswerKeys": [
+        [
+          "1NECxcoVj74C4La4Exsb",
+          1
+        ],
+        [
+          "5yhLrD9rTGzN2gtdQfJT",
+          1
+        ],
+        [
+          "Eis9IpjcEv3eG0MfdCVQ",
+          0
+        ]
+      ]
+    },
+    {
+      "attemptId": "gpTviPMXfDdz5QJzCkV9C7Jf8J83_Qe8DuGpnvwlvF6IwzxNi",
+      "studentName": "Rohan Santosh Thombare",
+      "prn": "2606797111922519",
+      "exam": "Proctored Test 2 (MDM - Proctored Test 2)",
+      "paper": "Set B",
+      "score": "20 / 20 (100%)",
+      "status": "submitted",
+      "answersCount": 10,
+      "sampleAnswerKeys": [
+        [
+          "Fnb7uaOvhDC3F7GsVm9m",
+          1
+        ],
+        [
+          "GFWwOOwS7qg3nRBwH3is",
+          1
+        ],
+        [
+          "OkMwhZOazjopNF16S61a",
+          2
+        ]
+      ]
+    },
+    {
+      "attemptId": "5XtfYDjYUbSljUKnRKViZ3n51vZ2_Qe8DuGpnvwlvF6IwzxNi",
+      "studentName": "ANKITA JALINDAR SALUNKE ",
+      "prn": "2606797111922504",
+      "exam": "Proctored Test 2 (MDM - Proctored Test 2)",
+      "paper": "Set B",
+      "score": "18 / 20 (90%)",
+      "status": "submitted",
+      "answersCount": 10,
+      "sampleAnswerKeys": [
+        [
+          "Fnb7uaOvhDC3F7GsVm9m",
+          1
+        ],
+        [
+          "GFWwOOwS7qg3nRBwH3is",
+          1
+        ],
+        [
+          "OkMwhZOazjopNF16S61a",
+          2
+        ]
+      ]
+    },
+    {
+      "attemptId": "8s8FZKD7KpQgvxm113EdfSSoLwJ3_EnT9JdmH6ktwt9fWAfgg",
+      "studentName": "Amruta Pradip Kalbhor ",
+      "prn": "2506797111242075",
+      "exam": "UNIT TEST-1 (DIGITAL ELECTRONICS - UNIT TEST-1)",
+      "paper": "Set C",
+      "score": "14 / 20 (70%)",
+      "status": "submitted",
+      "answersCount": 9,
+      "sampleAnswerKeys": [
+        [
+          "10fH8og5cQ4IjjAUfBgl",
+          1
+        ],
+        [
+          "3iTLp4xvnWVIR4tPuTz5",
+          1
+        ],
+        [
+          "4YeGnaefXGqgYTDRI5YH",
+          0
+        ]
+      ]
+    },
+    {
+      "attemptId": "jeozMk1IIYfwr47wvC89b53G0kz2_4afNBrdyp76D7yoCRDWV",
+      "studentName": "Naman Dattatray Dere ",
+      "prn": "23067971372021",
+      "exam": "Unit 3 Examination (Cyber Security - Unit 3 Examination)",
+      "paper": "Set D",
+      "score": "20 / 20 (100%)",
+      "status": "submitted",
+      "answersCount": 10,
+      "sampleAnswerKeys": [
+        [
+          "CDz75tUYa1ni6RmIxcaB",
+          0
+        ],
+        [
+          "HQmJOASgK5h2j0R2Ixej",
+          2
+        ],
+        [
+          "LqS78W9GsSsh1hTDmB0a",
+          3
+        ]
+      ]
+    }
+  ]
+}

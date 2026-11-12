@@ -1,0 +1,432 @@
+{
+  "totalAttemptsInDb": 2464,
+  "attemptDateDistribution": {
+    "2026-11-04": 2462,
+    "2026-11-03": 2
+  },
+  "sem1AttemptsCount": 702,
+  "sem1AttemptsSample": [
+    {
+      "studentName": "Daksh Vinayak Shinde ",
+      "prn": "26067972591020",
+      "paperId": "42Tr1FKxSO1l5WWF8Q48",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T09:50:00.883Z",
+      "submittedAt": "2026-11-04T09:50:02.459Z"
+    },
+    {
+      "studentName": "Daksh Vinayak Shinde ",
+      "prn": "26067972591020",
+      "paperId": "kOH8kPLG4JNm6K6HSAuD",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T07:31:29.260Z",
+      "submittedAt": "2026-11-04T07:31:42.541Z"
+    },
+    {
+      "studentName": "Siddhant ashok kadam",
+      "prn": "26067972421096",
+      "paperId": "8Cp06CkKQ5m1Vx8t6npC",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T10:44:26.303Z",
+      "submittedAt": "2026-11-04T10:44:38.021Z"
+    },
+    {
+      "studentName": "Siddhant ashok kadam",
+      "prn": "26067972421096",
+      "paperId": "ShypHnxQN7J4giYgbRmW",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T10:09:22.518Z",
+      "submittedAt": "2026-11-04T10:09:32.301Z"
+    },
+    {
+      "studentName": "Siddhant ashok kadam",
+      "prn": "26067972421096",
+      "paperId": "URK8yXp0hGM3S2eT91UW",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T11:12:39.581Z"
+    },
+    {
+      "studentName": "Ayush Ankush Shelar",
+      "prn": "26067972591015",
+      "paperId": "MOyFUiC7PWww4TyiqnZZ",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T09:41:01.041Z",
+      "submittedAt": "2026-11-04T09:41:02.178Z"
+    },
+    {
+      "studentName": "Ayush Ankush Shelar",
+      "prn": "26067972591015",
+      "paperId": "cDqG2JzzD8XHdbVgRMZm",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T07:29:45.031Z",
+      "submittedAt": "2026-11-04T07:29:47.422Z"
+    },
+    {
+      "studentName": "vedant vitthal ghadge",
+      "prn": "26067973721036",
+      "paperId": "MOyFUiC7PWww4TyiqnZZ",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T09:52:07.886Z",
+      "submittedAt": "2026-11-04T09:52:11.162Z"
+    },
+    {
+      "studentName": "vedant vitthal ghadge",
+      "prn": "26067973721036",
+      "paperId": "eEscmrSv8WklWPLV7IyQ",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T07:20:40.941Z",
+      "submittedAt": "2026-11-04T07:20:46.678Z"
+    },
+    {
+      "studentName": "aryan deepak salvi ",
+      "prn": "679726011005",
+      "paperId": "JGg2D4rj02xSnTuNdj4r",
+      "dept": "Applied Science & Engineering",
+      "sem": "Semester 1",
+      "startedAt": "2026-11-04T10:42:21.355Z",
+      "submittedAt": "2026-11-04T10:42:22.846Z"
+    }
+  ],
+  "livePaperDetails": [
+    {
+      "paperId": "bep8RVDisIa59k8lMBrE",
+      "paperTitle": "Set C",
+      "paperSubject": "Unit Test 1 (Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "JzP9TRn3AH4MCt7i372i",
+      "examName": "Unit Test 1 (Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 51
+    },
+    {
+      "paperId": "ofRnIgXV7vyVmRq7hCz0",
+      "paperTitle": "Set D",
+      "paperSubject": "Unit test 2 ( Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "P2RBUsPz0NVemxRHDzEi",
+      "examName": "Unit test 2 ( Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 50
+    },
+    {
+      "paperId": "JGg2D4rj02xSnTuNdj4r",
+      "paperTitle": "Set A",
+      "paperSubject": "Unit Test 1 (Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "JzP9TRn3AH4MCt7i372i",
+      "examName": "Unit Test 1 (Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 49
+    },
+    {
+      "paperId": "8Cp06CkKQ5m1Vx8t6npC",
+      "paperTitle": "Set B",
+      "paperSubject": "Unit Test 1 (Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "JzP9TRn3AH4MCt7i372i",
+      "examName": "Unit Test 1 (Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 47
+    },
+    {
+      "paperId": "K8Fwtpf0RJijnTMUIQHf",
+      "paperTitle": "SET A",
+      "paperSubject": "EM-III",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "FESbl0n4wfYgjbV1HZgH",
+      "examName": "EM-III_Unit Test-II",
+      "examCreatedBy": "Prof.Amruta Madhukar Mahadik",
+      "count": 47
+    },
+    {
+      "paperId": "URK8yXp0hGM3S2eT91UW",
+      "paperTitle": "Set B",
+      "paperSubject": "Unit test 2 ( Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "P2RBUsPz0NVemxRHDzEi",
+      "examName": "Unit test 2 ( Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 46
+    },
+    {
+      "paperId": "m95ddZ2HgxWtAELi1WcR",
+      "paperTitle": "Set D",
+      "paperSubject": "Unit Test 1 (Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "JzP9TRn3AH4MCt7i372i",
+      "examName": "Unit Test 1 (Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 45
+    },
+    {
+      "paperId": "F11tZfr1yTcP6JC3Z4pZ",
+      "paperTitle": "Set C",
+      "paperSubject": "Unit test 2 ( Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "P2RBUsPz0NVemxRHDzEi",
+      "examName": "Unit test 2 ( Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 45
+    },
+    {
+      "paperId": "eEscmrSv8WklWPLV7IyQ",
+      "paperTitle": "Set D",
+      "paperSubject": "Design Thinking (26ASVSC210) - Unit Test - I",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "t2nAFApclPX3ArA5BeiA",
+      "examName": "Unit Test - I",
+      "examCreatedBy": "Prof. Pravin Bhalchandra Nikam",
+      "count": 44
+    },
+    {
+      "paperId": "Lt4ysdkXMNk3xAEOyfpq",
+      "paperTitle": "Set C",
+      "paperSubject": "EDC - UNIT TEST 2",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "edzBm5UBtlgHeC2ZsuQK",
+      "examName": "UNIT TEST 2",
+      "examCreatedBy": "Prof.Jawale P.S.",
+      "count": 44
+    },
+    {
+      "paperId": "hPQNR6yjZgA2KX66zf35",
+      "paperTitle": "Set D",
+      "paperSubject": "Object Oriented Programming - DIV A & B",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "hzl2Ege8d8xaNu5V4n62",
+      "examName": "Unit Test-III",
+      "examCreatedBy": "Prof.Pawar.S.D",
+      "count": 41
+    },
+    {
+      "paperId": "k4r0r5uNmfm2jOVVigTi",
+      "paperTitle": "Set B",
+      "paperSubject": "EDC - UNIT TEST 2",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "edzBm5UBtlgHeC2ZsuQK",
+      "examName": "UNIT TEST 2",
+      "examCreatedBy": "Prof.Jawale P.S.",
+      "count": 41
+    },
+    {
+      "paperId": "50A0BO0trfc8SUDnb8UR",
+      "paperTitle": "Set B",
+      "paperSubject": "OPERATRING SYSTEMS - UNIT TEST-2",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 5",
+      "examId": "dEnzQoGZjnWMB9D4QVKU",
+      "examName": "UNIT TEST-2",
+      "examCreatedBy": "DINESHKUMAR P",
+      "count": 41
+    },
+    {
+      "paperId": "GV8ykxZNy3ASX8WxabBz",
+      "paperTitle": "Set B",
+      "paperSubject": "Object Oriented Programming - DIV A & B",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "hzl2Ege8d8xaNu5V4n62",
+      "examName": "Unit Test-III",
+      "examCreatedBy": "Prof.Pawar.S.D",
+      "count": 41
+    },
+    {
+      "paperId": "vx8VBoBWMqgZhsfelSYv",
+      "paperTitle": "Set D",
+      "paperSubject": "Life of Chhatrapati Shivaji Maharaj - Unit 1 Examination (LCSM)",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "MAR6uI1SHl8AxdKXkVWa",
+      "examName": "Unit 1 Examination (LCSM)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 39
+    },
+    {
+      "paperId": "d1OhjqDqeDoVtfZsfUGY",
+      "paperTitle": "Set C",
+      "paperSubject": "DIGITAL ELECTRONICS - UNIT TEST-2",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "LiP98Y53hWRREM6RqKr0",
+      "examName": "UNIT TEST-2",
+      "examCreatedBy": "Santosh Itraj",
+      "count": 38
+    },
+    {
+      "paperId": "grTiHRscfmZwkZjS9qgy",
+      "paperTitle": "Set C",
+      "paperSubject": "Object Oriented Programming - DIV A & B",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "hzl2Ege8d8xaNu5V4n62",
+      "examName": "Unit Test-III",
+      "examCreatedBy": "Prof.Pawar.S.D",
+      "count": 38
+    },
+    {
+      "paperId": "DfP881ursVxLy7FZsk68",
+      "paperTitle": "Set A",
+      "paperSubject": "Unit test 2 ( Marathi)",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "P2RBUsPz0NVemxRHDzEi",
+      "examName": "Unit test 2 ( Marathi)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 37
+    },
+    {
+      "paperId": "JI3kjlaVcGyHPKDNoQCE",
+      "paperTitle": "Set B",
+      "paperSubject": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "3l5FSkG0XEi0DD4NSWAR",
+      "examName": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+      "examCreatedBy": "Prof.ashwini.kshirsagar",
+      "count": 37
+    },
+    {
+      "paperId": "UXASwldkOSRDMORwmurf",
+      "paperTitle": "Set C",
+      "paperSubject": "Life of Chhatrapati Shivaji maharaj - Unit test 2 (LCSM)",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "dRCwjaWGZS63aN4DPl10",
+      "examName": "Unit test 2 (LCSM)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 37
+    },
+    {
+      "paperId": "KX4zq9dbSI5v1ddrfNJZ",
+      "paperTitle": "Set A",
+      "paperSubject": "Engineering Mechanics (26ASESC204) - Unit Test - I",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "bNbP4GgicCIloRBKhrnc",
+      "examName": "Unit Test - I",
+      "examCreatedBy": "Prof. Pravin Bhalchandra Nikam",
+      "count": 37
+    },
+    {
+      "paperId": "MOyFUiC7PWww4TyiqnZZ",
+      "paperTitle": "Set B",
+      "paperSubject": "Engineering Mechanics (26ASESC204) - Unit Test - I",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "bNbP4GgicCIloRBKhrnc",
+      "examName": "Unit Test - I",
+      "examCreatedBy": "Prof. Pravin Bhalchandra Nikam",
+      "count": 36
+    },
+    {
+      "paperId": "uSRVV1b0lgLJZYb4Xvo2",
+      "paperTitle": "Set D",
+      "paperSubject": "DIGITAL ELECTRONICS - UNIT TEST-2",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "LiP98Y53hWRREM6RqKr0",
+      "examName": "UNIT TEST-2",
+      "examCreatedBy": "Santosh Itraj",
+      "count": 36
+    },
+    {
+      "paperId": "trfK4sywiGnaRzJWXWat",
+      "paperTitle": "Set A",
+      "paperSubject": "Life of Chhatrapati Shivaji Maharaj - Unit 1 Examination (LCSM)",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "MAR6uI1SHl8AxdKXkVWa",
+      "examName": "Unit 1 Examination (LCSM)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 36
+    },
+    {
+      "paperId": "c7DHlfwWjD82JNIpzBct",
+      "paperTitle": "Set B",
+      "paperSubject": "Life of Chhatrapati Shivaji maharaj - Unit test 2 (LCSM)",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "dRCwjaWGZS63aN4DPl10",
+      "examName": "Unit test 2 (LCSM)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 35
+    },
+    {
+      "paperId": "Q2R0XPOqVxQYxLLgd0yo",
+      "paperTitle": "Set A",
+      "paperSubject": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "3l5FSkG0XEi0DD4NSWAR",
+      "examName": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+      "examCreatedBy": "Prof.ashwini.kshirsagar",
+      "count": 35
+    },
+    {
+      "paperId": "FKL1SMIY9pg8OQ2el2iA",
+      "paperTitle": "Set D",
+      "paperSubject": "Life of Chhatrapati Shivaji maharaj - Unit test 2 (LCSM)",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "dRCwjaWGZS63aN4DPl10",
+      "examName": "Unit test 2 (LCSM)",
+      "examCreatedBy": "Mayuri Aniket Ghadage",
+      "count": 34
+    },
+    {
+      "paperId": "XBCEkz6Nucp2HY2l0t5L",
+      "paperTitle": "Set B",
+      "paperSubject": "DIGITAL ELECTRONICS - UNIT TEST-2",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "LiP98Y53hWRREM6RqKr0",
+      "examName": "UNIT TEST-2",
+      "examCreatedBy": "Santosh Itraj",
+      "count": 33
+    },
+    {
+      "paperId": "dJsG0wOV8yAtyl6Um2jV",
+      "paperTitle": "Set D",
+      "paperSubject": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+      "paperDept": "Computer Science & Engineering",
+      "paperSem": "Semester 3",
+      "examId": "3l5FSkG0XEi0DD4NSWAR",
+      "examName": "Discrete Mathematics - Unit 3: Combinatorics: Recurrence Relations",
+      "examCreatedBy": "Prof.ashwini.kshirsagar",
+      "count": 33
+    },
+    {
+      "paperId": "42Tr1FKxSO1l5WWF8Q48",
+      "paperTitle": "Set C",
+      "paperSubject": "Engineering Mechanics (26ASESC204) - Unit Test - I",
+      "paperDept": "Applied Science & Engineering",
+      "paperSem": "Semester 1",
+      "examId": "bNbP4GgicCIloRBKhrnc",
+      "examName": "Unit Test - I",
+      "examCreatedBy": "Prof. Pravin Bhalchandra Nikam",
+      "count": 32
+    }
+  ],
+  "supaRecentAttempts": []
+}

@@ -1,4 +1,5 @@
 const { admin, db } = require('../firebase');
+const { getOrSetCache, invalidateCache } = require('../redis');
 
 // Helper to check if a user has Admin/SuperAdmin privileges ONLY
 const isAdmin = (user) => {
@@ -61,19 +62,26 @@ const verifyToken = async (req, res, next) => {
 
     const domain = email.substring(email.lastIndexOf('@') + 1);
     
-    // Server-side Domain Whitelist re-validation
-    const domainDoc = await db.collection('allowed_domains').doc(domain).get();
-    if (!domainDoc.exists || !domainDoc.data().isActive) {
+    // Server-side Domain Whitelist re-validation (Cached for 1 hour to save 1 read per request)
+    const domainData = await getOrSetCache(`allowed_domain:${domain}`, 3600, async () => {
+      const domainDoc = await db.collection('allowed_domains').doc(domain).get();
+      return domainDoc.exists ? domainDoc.data() : { isActive: false };
+    });
+
+    if (!domainData || !domainData.isActive) {
       return res.status(403).json({ error: `Forbidden: Email domain @${domain} is not whitelisted or is inactive.` });
     }
 
     // Attach decoded user info
     req.user = decodedToken;
     
-    // Fetch role & details from Firestore user profile
-    const userDoc = await db.collection('users').doc(decodedToken.uid).get();
-    if (userDoc.exists) {
-      const data = userDoc.data();
+    // Fetch role & details from Firestore user profile (Cached for 5 minutes to avoid reads on every heartbeat/poll)
+    const data = await getOrSetCache(`user_profile:${decodedToken.uid}`, 300, async () => {
+      const userDoc = await db.collection('users').doc(decodedToken.uid).get();
+      return userDoc.exists ? userDoc.data() : null;
+    });
+
+    if (data) {
       if (data.suspended) {
         return res.status(403).json({ error: 'Forbidden: Your account has been suspended by the administrator. Contact your exam coordinator.' });
       }
@@ -144,7 +152,25 @@ const verifyToken = async (req, res, next) => {
 
     next();
   } catch (error) {
-    console.error('❌ Token verification failed:', error.message);
+    const msg = String(error?.message || '');
+    const isQuotaOrDbError =
+      error?.code === 8 ||
+      error?.code === 7 ||
+      error?.code === 14 ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('Quota exceeded') ||
+      msg.includes('PERMISSION_DENIED') ||
+      msg.includes('UNAVAILABLE') ||
+      msg.includes('DEADLINE_EXCEEDED');
+
+    if (isQuotaOrDbError) {
+      console.error('❌ Firestore service unavailable during auth check:', msg);
+      return res.status(503).json({
+        error: 'Firebase Firestore quota exceeded or billing restricted. Please check Firebase Usage & Billing.'
+      });
+    }
+
+    console.error('❌ Token verification failed:', msg);
     return res.status(403).json({ error: 'Forbidden: Invalid token.' });
   }
 };

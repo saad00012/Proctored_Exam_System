@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../firebase');
 const { verifyToken, isTeacherOrAdmin } = require('../middleware/auth');
+const { getOrSetCache } = require('../redis');
 
 // 1. Report Violation
 router.post('/report-violation', verifyToken, async (req, res) => {
@@ -46,11 +47,16 @@ router.post('/report-violation', verifyToken, async (req, res) => {
         }
       }
 
-      const configDoc = await transaction.get(db.collection('settings').doc('config'));
       let warningThreshold = 3;
-      if (configDoc.exists) {
-        warningThreshold = configDoc.data().warningThreshold || 3;
-      }
+      try {
+        const configData = await getOrSetCache('settings:config', 600, async () => {
+          const cDoc = await db.collection('settings').doc('config').get();
+          return cDoc.exists ? cDoc.data() : {};
+        });
+        if (configData && configData.warningThreshold) {
+          warningThreshold = configData.warningThreshold;
+        }
+      } catch (_) {}
 
       let cumulativeWarnings = 0;
       const attemptsSnapshot = await db.collection('exam_attempts')

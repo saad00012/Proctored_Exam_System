@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import API_BASE_URL from '../config';
+import { db } from '../firebase';
+import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
 import { exportStyledExcelGradeSheet, printCollegeGradeSheet } from '../utils/gradeSheetExporter';
 
 function ExamHistory({ user }) {
@@ -10,22 +12,26 @@ function ExamHistory({ user }) {
     questions,
     attempts,
     students,
+    teachers = [],
     departments = [],
     role,
     loadHistoricalAttempts,
     isHistoryLoading,
     hasHistoryLoaded,
     activeDataSource,
+    setActiveDataSource,
     getAuthToken,
     supabaseOverview,
     isSupabaseLoading,
     loadSupabaseArchiveData,
     archiveParticipantsCache = {},
-    setArchiveParticipantsCache
+    setArchiveParticipantsCache,
+    loadUsersOnDemand
   } = useApp();
 
   // Filters & Search
   const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTeacher, setSelectedTeacher] = useState('All');
   const [selectedDept, setSelectedDept] = useState('All');
   const [selectedSemester, setSelectedSemester] = useState('All');
   const [statusFilter, setStatusFilter] = useState('with_submissions'); // 'with_submissions' | 'all' | 'unattempted'
@@ -33,6 +39,181 @@ function ExamHistory({ user }) {
   const [studentSearchQuery, setStudentSearchQuery] = useState('');
   const [reviewingParticipant, setReviewingParticipant] = useState(null);
   const [reviewExamGroup, setReviewExamGroup] = useState(null);
+  const [isSyncingLive, setIsSyncingLive] = useState(false);
+
+  const handleSyncLiveToSupabase = async () => {
+    setIsSyncingLive(true);
+    try {
+      const token = await getAuthToken();
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`${API_BASE_URL}/admin/archive/sync-now`, {
+        method: 'POST',
+        headers
+      });
+      if (res.ok) {
+        const data = await res.json();
+        alert(`✅ Mirrored to Supabase Archive: ${data.message || 'Synced successfully.'}`);
+        if (loadSupabaseArchiveData) {
+          await loadSupabaseArchiveData();
+        }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert(`⚠️ Sync failed: ${err.error || 'Server error'}`);
+      }
+    } catch (e) {
+      alert(`⚠️ Error syncing: ${e.message}`);
+    } finally {
+      setIsSyncingLive(false);
+    }
+  };
+
+  // On-demand paper questions cache for student review modal
+  const [reviewQuestionsCache, setReviewQuestionsCache] = useState({});
+  const [reviewLoading, setReviewLoading] = useState(false);
+
+  const handleOpenReview = async (student, exam) => {
+    setReviewingParticipant(student);
+    const activeExam = exam || reviewExamGroup;
+    if (activeExam) setReviewExamGroup(activeExam);
+
+    const rawPaperId = student?.paperId || student?.primaryAttempt?.paperId;
+    const attemptId = student?.primaryAttempt?.id || student?.id;
+    const paperTitle = student?.paperTitle || student?.primaryAttempt?.paperTitle;
+
+    // Check if questions already cached under rawPaperId or paperTitle
+    if (rawPaperId && reviewQuestionsCache[rawPaperId] && reviewQuestionsCache[rawPaperId].length > 0) {
+      return;
+    }
+
+    // Try resolving paper ID from activeExam if rawPaperId is missing or doesn't match
+    let resolvedPaperId = rawPaperId;
+    if (activeExam?.papers && Array.isArray(activeExam.papers)) {
+      const match = activeExam.papers.find(p => 
+        (rawPaperId && p.id === rawPaperId) ||
+        (paperTitle && p.title && (p.title.trim().toLowerCase() === paperTitle.trim().toLowerCase() || p.title.toLowerCase().includes(paperTitle.toLowerCase())))
+      );
+      if (match) {
+        resolvedPaperId = match.id;
+      }
+    }
+
+    if (resolvedPaperId && reviewQuestionsCache[resolvedPaperId] && reviewQuestionsCache[resolvedPaperId].length > 0) {
+      return;
+    }
+
+    // Extract student answer question IDs
+    let answers = student?.answers || student?.primaryAttempt?.answers || {};
+    if (typeof answers === 'string') {
+      try { answers = JSON.parse(answers); } catch (_) { answers = {}; }
+    }
+    const questionIds = (answers && typeof answers === 'object') ? Object.keys(answers) : [];
+
+    setReviewLoading(true);
+    try {
+      const token = await getAuthToken();
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+
+      // 1. Fetch paper questions from universal archive API endpoint with full fallback parameters
+      const paperQueryTarget = resolvedPaperId || rawPaperId || 'resolve';
+      const qParams = new URLSearchParams();
+      if (activeExam?.id) qParams.append('examId', activeExam.id);
+      if (paperTitle) qParams.append('paperTitle', paperTitle);
+      if (questionIds.length > 0) qParams.append('questionIds', questionIds.join(','));
+
+      const res = await fetch(`${API_BASE_URL}/admin/archive/paper-questions/${paperQueryTarget}?${qParams.toString()}`, { headers });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.questions) && data.questions.length > 0) {
+          const cacheUpdates = {};
+          if (resolvedPaperId) cacheUpdates[resolvedPaperId] = data.questions;
+          if (rawPaperId) cacheUpdates[rawPaperId] = data.questions;
+          if (paperTitle) cacheUpdates[paperTitle] = data.questions;
+          if (attemptId) cacheUpdates[attemptId] = data.questions;
+          setReviewQuestionsCache(prev => ({ ...prev, ...cacheUpdates }));
+          setReviewLoading(false);
+          return;
+        }
+      }
+
+      // 2. Fallback: try attempt detail endpoint
+      if (attemptId) {
+        const attRes = await fetch(`${API_BASE_URL}/admin/archive/attempt/${attemptId}`, { headers });
+        if (attRes && attRes.ok) {
+          const data = await attRes.json();
+          if (Array.isArray(data.questions) && data.questions.length > 0) {
+            const cacheUpdates = {};
+            if (resolvedPaperId) cacheUpdates[resolvedPaperId] = data.questions;
+            if (rawPaperId) cacheUpdates[rawPaperId] = data.questions;
+            cacheUpdates[attemptId] = data.questions;
+            setReviewQuestionsCache(prev => ({ ...prev, ...cacheUpdates }));
+            if (data.attempt?.answers && typeof data.attempt.answers === 'object') {
+              setReviewingParticipant(prev => prev ? { ...prev, answers: data.attempt.answers } : prev);
+            }
+            setReviewLoading(false);
+            return;
+          }
+        }
+      }
+
+      // 3. Fallback Tier 3: Direct On-Demand Live Firestore query (Zero batch cost, strictly single paper)
+      if (db) {
+        const targetPid = resolvedPaperId || rawPaperId;
+        if (targetPid) {
+          try {
+            const snap = await getDocs(query(collection(db, 'questions'), where('paperId', '==', targetPid)));
+            if (!snap.empty) {
+              const liveQs = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+              setReviewQuestionsCache(prev => ({
+                ...prev,
+                [targetPid]: liveQs,
+                ...(rawPaperId ? { [rawPaperId]: liveQs } : {}),
+                ...(resolvedPaperId ? { [resolvedPaperId]: liveQs } : {})
+              }));
+              setReviewLoading(false);
+              return;
+            }
+          } catch (fsErr) {
+            console.warn('Firestore paperId fallback query warning:', fsErr);
+          }
+        }
+
+        // Tier 3b: If answer question IDs exist, retrieve directly by document ID
+        if (questionIds.length > 0) {
+          try {
+            const docSnaps = await Promise.all(questionIds.slice(0, 50).map(qid => getDoc(doc(db, 'questions', qid)).catch(() => null)));
+            const liveQs = docSnaps.filter(s => s && s.exists()).map(s => ({ id: s.id, ...s.data() }));
+            if (liveQs.length > 0) {
+              const cacheKey = targetPid || attemptId || 'resolved';
+              setReviewQuestionsCache(prev => ({ ...prev, [cacheKey]: liveQs }));
+              setReviewLoading(false);
+              return;
+            }
+          } catch (fsDocErr) {
+            console.warn('Firestore question doc IDs lookup warning:', fsDocErr);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Could not load review questions:', err);
+    } finally {
+      setReviewLoading(false);
+    }
+  };
+
+  // Auto-fetch questions whenever reviewingParticipant is opened if not already cached
+  React.useEffect(() => {
+    if (reviewingParticipant) {
+      const pId = reviewingParticipant.paperId || reviewingParticipant.primaryAttempt?.paperId;
+      const attId = reviewingParticipant.primaryAttempt?.id || reviewingParticipant.id;
+      const title = reviewingParticipant.paperTitle;
+      const hasCached = (pId && reviewQuestionsCache[pId]?.length > 0) || 
+                        (attId && reviewQuestionsCache[attId]?.length > 0) ||
+                        (title && reviewQuestionsCache[title]?.length > 0);
+      if (!hasCached) {
+        handleOpenReview(reviewingParticipant, reviewExamGroup);
+      }
+    }
+  }, [reviewingParticipant]);
 
   // Supabase Cold Archive Exam Participants Cache (Local tracking of loading states)
   const [loadingExamParticipants, setLoadingExamParticipants] = useState({});
@@ -83,6 +264,13 @@ function ExamHistory({ user }) {
       loadHistoricalAttempts();
     }
   }, [activeDataSource, hasHistoryLoaded, isHistoryLoading, loadHistoricalAttempts]);
+
+  // Ensure teacher profiles are loaded on demand if not yet cached
+  React.useEffect(() => {
+    if ((!teachers || teachers.length === 0) && loadUsersOnDemand) {
+      loadUsersOnDemand();
+    }
+  }, [teachers, loadUsersOnDemand]);
 
   // Compute student score
   const computeScore = (attempt, paperId) => {
@@ -146,24 +334,53 @@ function ExamHistory({ user }) {
 
   const isSuperAdmin = role === 'superadmin' || user?.role === 'superadmin' || user?.role === 'admin' || user?.email?.toLowerCase().startsWith('admin');
 
+  // Robust matching helper to determine if an exam/paper was authored by the current faculty member
+  const matchesTeacherAuthor = React.useCallback((item) => {
+    if (isSuperAdmin) return true;
+    if (!item) return false;
+    const userUid = user?.uid;
+    const userEmail = (user?.email || '').trim().toLowerCase();
+    const userName = (user?.name || '').trim().toLowerCase();
+
+    // 1. Direct creator UID match
+    if (userUid && item.createdById && item.createdById === userUid) return true;
+
+    // 2. Creator email match
+    const itemEmail = (item.createdByEmail || item.teacherEmail || '').trim().toLowerCase();
+    if (userEmail && itemEmail) {
+      if (itemEmail === userEmail) return true;
+      if (itemEmail.split('@')[0] === userEmail.split('@')[0]) return true;
+    }
+
+    // 3. Creator Name match (including handling Prof. / Dr. / Mrs. / Er. honorifics)
+    const itemName = (item.createdBy || item.createdByName || item.teacherName || item.faculty || '').trim().toLowerCase();
+    if (userName && itemName && itemName !== 'faculty' && itemName !== 'super admin') {
+      if (itemName === userName) return true;
+      const cleanItem = itemName.replace(/^(prof\.|dr\.|mr\.|mrs\.|er\.)\s*/i, '').trim();
+      const cleanUser = userName.replace(/^(prof\.|dr\.|mr\.|mrs\.|er\.)\s*/i, '').trim();
+      if (cleanItem === cleanUser) return true;
+      if (cleanItem.includes(cleanUser) || cleanUser.includes(cleanItem)) return true;
+
+      // Match first name and last name
+      const userParts = cleanUser.split(/\s+/).filter(p => p.length > 2);
+      if (userParts.length >= 2 && userParts.every(part => cleanItem.includes(part))) {
+        return true;
+      }
+    }
+
+    return false;
+  }, [isSuperAdmin, user]);
+
   // Filter papers and exams strictly by creator for non-SuperAdmin teachers
   const scopedPapers = React.useMemo(() => {
     if (isSuperAdmin) return papers;
-    return papers.filter(p =>
-      (p.createdById && p.createdById === user?.uid) ||
-      (p.createdByEmail && p.createdByEmail.toLowerCase() === user?.email?.toLowerCase()) ||
-      (p.createdBy && p.createdBy.toLowerCase() === user?.name?.toLowerCase())
-    );
-  }, [papers, isSuperAdmin, user]);
+    return papers.filter(matchesTeacherAuthor);
+  }, [papers, isSuperAdmin, matchesTeacherAuthor]);
 
   const scopedExams = React.useMemo(() => {
     if (isSuperAdmin) return exams;
-    return exams.filter(ex =>
-      (ex.createdById && ex.createdById === user?.uid) ||
-      (ex.createdByEmail && ex.createdByEmail.toLowerCase() === user?.email?.toLowerCase()) ||
-      (ex.createdBy && ex.createdBy.toLowerCase() === user?.name?.toLowerCase())
-    );
-  }, [exams, isSuperAdmin, user]);
+    return exams.filter(matchesTeacherAuthor);
+  }, [exams, isSuperAdmin, matchesTeacherAuthor]);
 
   // Helper to consolidate raw student attempts into unique human participant records
   const consolidateParticipantsList = (rawAttemptsList, examGroup) => {
@@ -252,9 +469,15 @@ function ExamHistory({ user }) {
 
       const resolvedScore = primaryAttempt.score !== undefined && primaryAttempt.score !== null ? primaryAttempt.score : scoreObj.score;
       const resolvedTotal = primaryAttempt.totalMarks !== undefined && primaryAttempt.totalMarks !== null ? primaryAttempt.totalMarks : scoreObj.total;
-      const resolvedPercent = primaryAttempt.percentage !== undefined && primaryAttempt.percentage !== null
-        ? primaryAttempt.percentage
+      let resolvedPercent = primaryAttempt.percentage !== undefined && primaryAttempt.percentage !== null
+        ? Number(primaryAttempt.percentage)
         : (resolvedTotal > 0 ? Math.round(((resolvedScore / resolvedTotal) * 100 + Number.EPSILON) * 100) / 100 : scoreObj.percent);
+      if (!Number.isFinite(resolvedPercent) || isNaN(resolvedPercent) || resolvedPercent < 0) {
+        resolvedPercent = (resolvedTotal > 0 && resolvedScore >= 0) ? Math.round((resolvedScore / resolvedTotal) * 100) : 0;
+      }
+      if (resolvedPercent > 100) {
+        resolvedPercent = (resolvedTotal > 0 && resolvedScore <= resolvedTotal) ? Math.round((resolvedScore / resolvedTotal) * 100) : 100;
+      }
 
       const resolvedPrn = (primaryAttempt.prnNumber && primaryAttempt.prnNumber !== 'N/A' && primaryAttempt.prnNumber !== 'null')
         ? primaryAttempt.prnNumber
@@ -291,10 +514,29 @@ function ExamHistory({ user }) {
         elapsedTime: totalElapsedTime,
         startedAt: primaryAttempt.startedAt || '',
         submittedAt: primaryAttempt.submittedAt || '',
+        answers: primaryAttempt.answers || {},
         primaryAttempt: primaryAttempt,
         allAttempts: studentAtts
       };
     });
+  };
+
+  // Helper to resolve clean teacher display name
+  const resolveTeacherName = (createdBy, createdByEmail, createdById) => {
+    const rawName = (createdBy || '').trim();
+    if (rawName && rawName !== 'Faculty' && rawName !== 'null' && rawName !== 'undefined') {
+      return rawName;
+    }
+    const t = teachers.find(tch => 
+      (createdById && (tch.id === createdById || tch.uid === createdById)) ||
+      (createdByEmail && tch.email && tch.email.toLowerCase() === createdByEmail.toLowerCase())
+    );
+    if (t?.name && t.name.trim()) return t.name.trim();
+    if (createdByEmail && createdByEmail.includes('@')) {
+      const emailPrefix = createdByEmail.split('@')[0].replace(/[._-]/g, ' ');
+      return emailPrefix.replace(/\b\w/g, l => l.toUpperCase());
+    }
+    return rawName || 'Faculty';
   };
 
   // Group papers by Exam ID / Subject so distinct exams never merge into an 8-set pool
@@ -303,6 +545,11 @@ function ExamHistory({ user }) {
   // First, initialize distinct exam groups from scopedExams
   scopedExams.forEach(ex => {
     const key = ex.id;
+    const teacherName = resolveTeacherName(
+      ex.createdBy || ex.createdByName || ex.teacherName || ex.faculty,
+      ex.createdByEmail || ex.teacherEmail,
+      ex.createdById
+    );
     subjectsMap.set(key, {
       id: ex.id,
       name: ex.name || ex.title || ex.subject || 'General Examination',
@@ -315,6 +562,9 @@ function ExamHistory({ user }) {
       scheduleEnd: ex.scheduleEnd || '',
       createdAt: ex.createdAt || '',
       passingPercentage: ex.passingPercentage || 40,
+      createdBy: teacherName,
+      createdByEmail: ex.createdByEmail || ex.teacherEmail || '',
+      createdById: ex.createdById || '',
       stats: ex.stats || null,
       papers: []
     });
@@ -342,6 +592,11 @@ function ExamHistory({ user }) {
     }
 
     if (!subjectsMap.has(examKey)) {
+      const pTeacher = resolveTeacherName(
+        p.createdBy || p.createdByName || p.faculty,
+        p.createdByEmail,
+        p.createdById
+      );
       subjectsMap.set(examKey, {
         id: p.examId || examKey,
         name: p.examName || p.title || p.subject || 'General Examination',
@@ -354,6 +609,9 @@ function ExamHistory({ user }) {
         scheduleEnd: p.scheduleEnd || '',
         createdAt: p.createdAt || '',
         passingPercentage: p.passingPercentage || 40,
+        createdBy: pTeacher,
+        createdByEmail: p.createdByEmail || '',
+        createdById: p.createdById || '',
         stats: p.stats || null,
         papers: []
       });
@@ -365,6 +623,11 @@ function ExamHistory({ user }) {
     if (!grp.scheduleEnd && p.scheduleEnd) grp.scheduleEnd = p.scheduleEnd;
     if (p.department && grp.department === 'Unassigned') grp.department = p.department;
     if (p.semester && grp.semester === 'N/A') grp.semester = p.semester;
+    if ((!grp.createdBy || grp.createdBy === 'Faculty') && p.createdBy && p.createdBy !== 'Faculty') {
+      grp.createdBy = p.createdBy;
+    }
+    if (!grp.createdByEmail && p.createdByEmail) grp.createdByEmail = p.createdByEmail;
+    if (!grp.createdById && p.createdById) grp.createdById = p.createdById;
   });
 
   // Aggregate stats per conducted exam (Consolidated strictly 1 row per unique human student)
@@ -374,45 +637,71 @@ function ExamHistory({ user }) {
     // Find all attempts associated with this exam's papers (from Supabase persistent cache if in archive mode, or live attempts)
     const examAttempts = (activeDataSource === 'supabase' && archiveParticipantsCache && archiveParticipantsCache[examGrp.id])
       ? archiveParticipantsCache[examGrp.id]
-      : attempts.filter(a => paperIds.includes(a.paperId));
+      : attempts.filter(a => paperIds.includes(a.paperId) || (a.examId && a.examId === examGrp.id));
     
     // Consolidate raw attempts into exactly 1 participant record per unique student
     const participants = consolidateParticipantsList(examAttempts, examGrp);
 
-    const hasLiveParticipants = participants.length > 0;
     const fallbackStats = examGrp.stats || {};
+    // When archive pre-computed stats have higher counts (e.g. submissions were archived and purged from live Firestore)
+    const hasCachedParticipants = Boolean(archiveParticipantsCache && archiveParticipantsCache[examGrp.id]);
+    const useArchiveStats = (!hasCachedParticipants && fallbackStats.totalParticipants > participants.length);
 
-    const totalParticipants = hasLiveParticipants
-      ? participants.length
-      : (fallbackStats.totalParticipants !== undefined ? fallbackStats.totalParticipants : 0);
+    const totalParticipants = useArchiveStats
+      ? fallbackStats.totalParticipants
+      : (participants.length > 0 ? participants.length : (fallbackStats.totalParticipants !== undefined ? fallbackStats.totalParticipants : 0));
 
-    const submittedCount = hasLiveParticipants
-      ? participants.filter(p => p.status === 'submitted' || p.status === 'submitted_reattempt').length
-      : (fallbackStats.submittedCount !== undefined ? fallbackStats.submittedCount : 0);
+    const submittedCount = useArchiveStats
+      ? fallbackStats.submittedCount
+      : (participants.length > 0
+          ? participants.filter(p => p.status === 'submitted' || p.status === 'submitted_reattempt').length
+          : (fallbackStats.submittedCount !== undefined ? fallbackStats.submittedCount : 0));
 
-    const inProgressCount = hasLiveParticipants
-      ? participants.filter(p => p.status === 'started').length
-      : (fallbackStats.inProgressCount !== undefined ? fallbackStats.inProgressCount : 0);
+    const inProgressCount = useArchiveStats
+      ? fallbackStats.inProgressCount
+      : (participants.length > 0
+          ? participants.filter(p => p.status === 'started').length
+          : (fallbackStats.inProgressCount !== undefined ? fallbackStats.inProgressCount : 0));
 
-    const malpracticeCount = hasLiveParticipants
-      ? participants.filter(p => p.status === 'malpractice_failed' || p.status === 'blocked_pending_review').length
-      : (fallbackStats.malpracticeCount !== undefined ? fallbackStats.malpracticeCount : 0);
+    const malpracticeCount = useArchiveStats
+      ? fallbackStats.malpracticeCount
+      : (participants.length > 0
+          ? participants.filter(p => p.status === 'malpractice_failed' || p.status === 'blocked_pending_review').length
+          : (fallbackStats.malpracticeCount !== undefined ? fallbackStats.malpracticeCount : 0));
 
-    const submittedScores = participants.filter(p => p.status === 'submitted' || p.status === 'submitted_reattempt').map(p => p.percentage);
-    const avgScore = submittedScores.length > 0
-      ? Math.round(submittedScores.reduce((a, b) => a + b, 0) / submittedScores.length)
-      : (fallbackStats.avgScore !== undefined ? fallbackStats.avgScore : 0);
+    const clampScore = (num) => {
+      const n = Number(num);
+      if (!Number.isFinite(n) || isNaN(n) || n < 0) return 0;
+      if (n > 100) return 100;
+      return Math.round(n * 10) / 10;
+    };
 
-    const maxScore = submittedScores.length > 0
-      ? Math.max(...submittedScores)
-      : (fallbackStats.maxScore !== undefined ? fallbackStats.maxScore : 0);
+    const submittedScores = participants
+      .filter(p => p.status === 'submitted' || p.status === 'submitted_reattempt')
+      .map(p => Number(p.percentage))
+      .filter(p => Number.isFinite(p) && !isNaN(p) && p >= 0 && p <= 100);
 
-    const minScore = submittedScores.length > 0
-      ? Math.min(...submittedScores)
-      : (fallbackStats.minScore !== undefined ? fallbackStats.minScore : 0);
+    const avgScore = useArchiveStats
+      ? clampScore(fallbackStats.avgScore)
+      : (submittedScores.length > 0
+          ? Math.round(submittedScores.reduce((a, b) => a + b, 0) / submittedScores.length)
+          : clampScore(fallbackStats.avgScore));
+
+    const maxScore = useArchiveStats
+      ? clampScore(fallbackStats.maxScore)
+      : (submittedScores.length > 0
+          ? Math.max(...submittedScores)
+          : clampScore(fallbackStats.maxScore));
+
+    const minScore = useArchiveStats
+      ? clampScore(fallbackStats.minScore)
+      : (submittedScores.length > 0
+          ? Math.min(...submittedScores)
+          : clampScore(fallbackStats.minScore));
 
     return {
       ...examGrp,
+      createdBy: resolveTeacherName(examGrp.createdBy, examGrp.createdByEmail, examGrp.createdById),
       totalParticipants,
       submittedCount,
       inProgressCount,
@@ -424,18 +713,68 @@ function ExamHistory({ user }) {
     };
   });
 
-  // Filter and sort exams according to search, department, semester, and submission status
+  // Compute unique sorted teacher options with count of conducted exams
+  const teacherOptions = React.useMemo(() => {
+    const teacherCounts = new Map();
+    conductedExams.forEach(exam => {
+      const teacher = (exam.createdBy || '').trim();
+      if (teacher && teacher !== 'Faculty' && teacher !== 'undefined' && teacher !== 'null') {
+        teacherCounts.set(teacher, (teacherCounts.get(teacher) || 0) + 1);
+      }
+    });
+
+    // Also include any teachers registered in the system
+    teachers.forEach(t => {
+      const tName = (t.name || '').trim();
+      if (tName && !teacherCounts.has(tName)) {
+        teacherCounts.set(tName, 0);
+      }
+    });
+
+    const sortedTeachers = Array.from(teacherCounts.keys()).sort((a, b) => a.localeCompare(b));
+    return [
+      { label: 'All Teachers / Faculty', value: 'All', count: conductedExams.length },
+      ...sortedTeachers.map(name => ({
+        label: name,
+        value: name,
+        count: teacherCounts.get(name) || 0
+      }))
+    ];
+  }, [conductedExams, teachers]);
+
+  // Filter and sort exams according to search, department, semester, teacher, and submission status
   const filteredExams = React.useMemo(() => {
     return conductedExams
       .filter(exam => {
         // Department filter — only applicable for SuperAdmin (teachers can't cross-filter by dept)
         if (isSuperAdmin && selectedDept !== 'All' && exam.department !== selectedDept) return false;
+        
+        // Semester filter
         const matchesSem = selectedSemester === 'All' || exam.semester === selectedSemester;
+        if (!matchesSem) return false;
+
+        // Teacher filter
+        if (selectedTeacher !== 'All') {
+          const teacherName = (exam.createdBy || '').trim().toLowerCase();
+          const targetTeacher = selectedTeacher.trim().toLowerCase();
+          const matchesTeacherName = teacherName === targetTeacher || teacherName.includes(targetTeacher);
+          const matchesTeacherEmail = exam.createdByEmail && teachers.some(
+            t => t.name?.trim().toLowerCase() === targetTeacher && t.email?.toLowerCase() === exam.createdByEmail?.toLowerCase()
+          );
+          const matchesTeacherId = exam.createdById && teachers.some(
+            t => t.name?.trim().toLowerCase() === targetTeacher && (t.id === exam.createdById || t.uid === exam.createdById)
+          );
+          if (!matchesTeacherName && !matchesTeacherEmail && !matchesTeacherId) return false;
+        }
+
+        // Search query filter (exam title, subject, teacher name, teacher email)
         const matchesSearch = !searchQuery ||
-                              (exam.subject && exam.subject.toLowerCase().includes(searchQuery.toLowerCase())) ||
-                              (exam.title && exam.title.toLowerCase().includes(searchQuery.toLowerCase())) ||
-                              (exam.name && exam.name.toLowerCase().includes(searchQuery.toLowerCase()));
-        if (!matchesSem || !matchesSearch) return false;
+          (exam.subject && exam.subject.toLowerCase().includes(searchQuery.toLowerCase())) ||
+          (exam.title && exam.title.toLowerCase().includes(searchQuery.toLowerCase())) ||
+          (exam.name && exam.name.toLowerCase().includes(searchQuery.toLowerCase())) ||
+          (exam.createdBy && exam.createdBy.toLowerCase().includes(searchQuery.toLowerCase())) ||
+          (exam.createdByEmail && exam.createdByEmail.toLowerCase().includes(searchQuery.toLowerCase()));
+        if (!matchesSearch) return false;
 
         if (statusFilter === 'with_submissions') return exam.totalParticipants > 0;
         if (statusFilter === 'unattempted') return exam.totalParticipants === 0;
@@ -453,7 +792,7 @@ function ExamHistory({ user }) {
         const dateB = new Date(b.scheduleStart || b.createdAt || 0).getTime();
         return dateB - dateA;
       });
-  }, [conductedExams, isSuperAdmin, selectedDept, selectedSemester, searchQuery, statusFilter]);
+  }, [conductedExams, isSuperAdmin, selectedDept, selectedSemester, selectedTeacher, searchQuery, statusFilter, teachers]);
 
   // Export CSV for an exam (Consolidated strictly 1 row per unique student)
   const handleExportCSV = async (exam) => {
@@ -541,13 +880,21 @@ function ExamHistory({ user }) {
   const totalAllParticipants = activeDataSource === 'supabase'
     ? (supabaseOverview?.submittedExams || 7247)
     : scopedAttempts.length;
-  const allSubmittedPercentages = conductedExams.flatMap(e => e.participants.filter(p => p.status === 'submitted').map(p => p.percentage));
+  const allSubmittedPercentages = conductedExams
+    .flatMap(e => (e.participants || []).filter(p => p.status === 'submitted' || p.status === 'submitted_reattempt').map(p => Number(p.percentage)))
+    .filter(p => Number.isFinite(p) && !isNaN(p) && p >= 0 && p <= 100);
+
   const overallAvgScore = allSubmittedPercentages.length > 0
     ? Math.round(allSubmittedPercentages.reduce((a, b) => a + b, 0) / allSubmittedPercentages.length)
     : (activeDataSource === 'supabase'
-        ? (conductedExams.filter(e => e.avgScore > 0).length > 0
-            ? Math.round(conductedExams.filter(e => e.avgScore > 0).reduce((sum, e) => sum + e.avgScore, 0) / conductedExams.filter(e => e.avgScore > 0).length)
-            : 64)
+        ? (() => {
+            const validExamAvgs = conductedExams
+              .map(e => Number(e.avgScore))
+              .filter(s => Number.isFinite(s) && !isNaN(s) && s > 0 && s <= 100);
+            return validExamAvgs.length > 0 
+              ? Math.round(validExamAvgs.reduce((sum, s) => sum + s, 0) / validExamAvgs.length) 
+              : 0;
+          })()
         : 0);
 
   const handleToggleExpandExam = async (examGrp, examUniqueKey) => {
@@ -557,7 +904,8 @@ function ExamHistory({ user }) {
     } else {
       setExpandedExamId(examUniqueKey);
       setStudentSearchQuery('');
-      if (activeDataSource === 'supabase' && (!archiveParticipantsCache || !archiveParticipantsCache[examGrp.id])) {
+      // In either mode, if participants count is 0 or less than fallback stats, pull complete participant list from archive
+      if (!archiveParticipantsCache || !archiveParticipantsCache[examGrp.id]) {
         await fetchSupabaseParticipants(examGrp.id);
       }
     }
@@ -565,13 +913,13 @@ function ExamHistory({ user }) {
 
   const handleExportExcelWithSupabase = async (examGrp) => {
     let participantsToExport = examGrp.participants;
-    if (!participantsToExport || participantsToExport.length === 0) {
-      if (activeDataSource === 'supabase') {
-        const atts = await fetchSupabaseParticipants(examGrp.id);
+    if (!participantsToExport || participantsToExport.length === 0 || (examGrp.stats && examGrp.stats.totalParticipants > participantsToExport.length)) {
+      const atts = await fetchSupabaseParticipants(examGrp.id);
+      if (atts && atts.length > 0) {
         participantsToExport = consolidateParticipantsList(atts, examGrp);
       } else {
         const paperIds = new Set(examGrp.papers.map(p => p.id));
-        const examAtts = attempts.filter(a => paperIds.has(a.paperId));
+        const examAtts = attempts.filter(a => paperIds.has(a.paperId) || (a.examId && a.examId === examGrp.id));
         participantsToExport = consolidateParticipantsList(examAtts, examGrp);
       }
     }
@@ -580,13 +928,13 @@ function ExamHistory({ user }) {
 
   const handleExportPDFWithSupabase = async (examGrp) => {
     let participantsToExport = examGrp.participants;
-    if (!participantsToExport || participantsToExport.length === 0) {
-      if (activeDataSource === 'supabase') {
-        const atts = await fetchSupabaseParticipants(examGrp.id);
+    if (!participantsToExport || participantsToExport.length === 0 || (examGrp.stats && examGrp.stats.totalParticipants > participantsToExport.length)) {
+      const atts = await fetchSupabaseParticipants(examGrp.id);
+      if (atts && atts.length > 0) {
         participantsToExport = consolidateParticipantsList(atts, examGrp);
       } else {
         const paperIds = new Set(examGrp.papers.map(p => p.id));
-        const examAtts = attempts.filter(a => paperIds.has(a.paperId));
+        const examAtts = attempts.filter(a => paperIds.has(a.paperId) || (a.examId && a.examId === examGrp.id));
         participantsToExport = consolidateParticipantsList(examAtts, examGrp);
       }
     }
@@ -601,7 +949,7 @@ function ExamHistory({ user }) {
             <h2 style={{ margin: 0 }}>📊 Exam History &amp; Scorecards</h2>
             {activeDataSource === 'supabase' ? (
               <span className="badge badge-info" style={{ fontSize: '0.75rem', fontWeight: 700, background: 'rgba(59, 130, 246, 0.15)', color: '#60a5fa', border: '1px solid rgba(59, 130, 246, 0.4)' }}>
-                🏛️ Mode: Supabase Master Cold Archive (171 Master Exams • 629 Paper Sets)
+                🏛️ Mode: Supabase Master Cold Archive ({conductedExams.length} Exams • 0 Firebase Reads)
               </span>
             ) : (
               <span className="badge badge-success" style={{ fontSize: '0.75rem', fontWeight: 700 }}>
@@ -611,19 +959,82 @@ function ExamHistory({ user }) {
           </div>
           <p style={{ marginTop: '0.35rem', color: 'var(--text-secondary)' }}>
             {activeDataSource === 'supabase'
-              ? 'Browsing all 171 historical examinations, 629 question paper sets, and 7,247 permanent submissions from Supabase PostgreSQL with 0 Firestore read charges.'
+              ? 'Browsing all permanent historical examinations and student scorecards from Supabase PostgreSQL with 0 Firestore read charges.'
               : 'Conducted proctored examinations and student scores from the past 48 hours. Historical examinations beyond 2 days are safely archived in the Supabase Cold Tier.'}
           </p>
         </div>
-        <button
-          onClick={activeDataSource === 'supabase' ? loadSupabaseArchiveData : loadHistoricalAttempts}
-          disabled={activeDataSource === 'supabase' ? isSupabaseLoading : isHistoryLoading}
-          className="btn btn-secondary btn-sm"
-          style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', padding: '0.45rem 0.9rem', fontSize: '0.82rem', fontWeight: 600 }}
-          title="Refresh complete exam history from database"
-        >
-          {(activeDataSource === 'supabase' ? isSupabaseLoading : isHistoryLoading) ? '⏳ Refreshing...' : '🔄 Refresh History'}
-        </button>
+        
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+          {/* In-page Toggle for seamless switching */}
+          <div style={{ display: 'flex', alignItems: 'center', background: 'rgba(255,255,255,0.06)', borderRadius: '20px', padding: '0.15rem 0.25rem', border: '1px solid var(--border-color)' }}>
+            <button
+              type="button"
+              onClick={() => setActiveDataSource('firebase')}
+              style={{
+                background: activeDataSource === 'firebase' ? 'linear-gradient(135deg, #10b981, #059669)' : 'transparent',
+                color: activeDataSource === 'firebase' ? '#fff' : 'var(--text-muted)',
+                border: 'none',
+                borderRadius: '16px',
+                padding: '0.3rem 0.75rem',
+                fontSize: '0.76rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.3rem',
+                boxShadow: activeDataSource === 'firebase' ? '0 2px 8px rgba(16, 185, 129, 0.4)' : 'none'
+              }}
+              title="View ongoing/today's live results"
+            >
+              <span>🟢</span> Live Today (24h)
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveDataSource('supabase')}
+              style={{
+                background: activeDataSource === 'supabase' ? 'linear-gradient(135deg, #3b82f6, #1d4ed8)' : 'transparent',
+                color: activeDataSource === 'supabase' ? '#fff' : 'var(--text-muted)',
+                border: 'none',
+                borderRadius: '16px',
+                padding: '0.3rem 0.75rem',
+                fontSize: '0.76rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.3rem',
+                boxShadow: activeDataSource === 'supabase' ? '0 2px 8px rgba(59, 130, 246, 0.4)' : 'none'
+              }}
+              title="View complete historical results from Supabase with 0 Firebase read charges"
+            >
+              <span>🏛️</span> All History (0 Reads)
+              {isSupabaseLoading && <span style={{ fontSize: '0.7rem' }}>⏳</span>}
+            </button>
+          </div>
+
+          {activeDataSource === 'supabase' && isSuperAdmin && (
+            <button
+              type="button"
+              onClick={handleSyncLiveToSupabase}
+              disabled={isSyncingLive}
+              className="btn btn-secondary btn-sm"
+              style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', padding: '0.4rem 0.75rem', fontSize: '0.78rem', fontWeight: 600, color: '#38bdf8' }}
+              title="Mirror latest live submissions from Firestore to Supabase archive immediately"
+            >
+              {isSyncingLive ? '⏳ Syncing...' : '⚡ Sync Live to Archive'}
+            </button>
+          )}
+
+          <button
+            onClick={activeDataSource === 'supabase' ? loadSupabaseArchiveData : loadHistoricalAttempts}
+            disabled={activeDataSource === 'supabase' ? isSupabaseLoading : isHistoryLoading}
+            className="btn btn-secondary btn-sm"
+            style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', padding: '0.45rem 0.9rem', fontSize: '0.82rem', fontWeight: 600 }}
+            title="Refresh complete exam history from database"
+          >
+            {(activeDataSource === 'supabase' ? isSupabaseLoading : isHistoryLoading) ? '⏳ Refreshing...' : '🔄 Refresh History'}
+          </button>
+        </div>
       </div>
 
       {(isHistoryLoading || (activeDataSource === 'supabase' && isSupabaseLoading)) && (
@@ -670,7 +1081,7 @@ function ExamHistory({ user }) {
           </div>
           <div className="stat-number" style={{ color: 'var(--color-success)' }}>{totalSubmissions}</div>
           <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-            {activeDataSource === 'supabase' ? '7,247 indexed student submissions' : `Out of ${totalAllParticipants} total attempts recorded`}
+            {activeDataSource === 'supabase' ? `${Number(totalSubmissions || 0).toLocaleString()} student submissions recorded` : `Out of ${totalAllParticipants} total attempts recorded`}
           </p>
         </div>
 
@@ -686,19 +1097,36 @@ function ExamHistory({ user }) {
 
       {/* Filters Bar */}
       <div className="glass-card" style={{ padding: '1.25rem', marginBottom: '1.75rem', display: 'flex', gap: '1rem', flexWrap: 'wrap', alignItems: 'center' }}>
-        <div style={{ flex: 2, minWidth: '240px' }}>
+        <div style={{ flex: 2, minWidth: '220px' }}>
           <input
             type="text"
             className="input-field"
-            placeholder="🔍 Search exam name or subject..."
+            placeholder="🔍 Search exam name, subject, or teacher..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
         </div>
 
+        {/* Filter by Teacher */}
+        <div style={{ flex: 1.2, minWidth: '180px' }}>
+          <select
+            className="input-field"
+            value={selectedTeacher}
+            onChange={(e) => setSelectedTeacher(e.target.value)}
+            style={{ fontWeight: selectedTeacher !== 'All' ? 700 : 400, color: selectedTeacher !== 'All' ? 'var(--primary)' : 'inherit' }}
+            title="Filter examinations by teacher / faculty"
+          >
+            {teacherOptions.map(t => (
+              <option key={t.value} value={t.value}>
+                {t.value === 'All' ? 'All Teachers / Faculty' : `👤 ${t.label} (${t.count})`}
+              </option>
+            ))}
+          </select>
+        </div>
+
         {/* Only SuperAdmin can filter by department — teachers see only their own exams */}
         {isSuperAdmin && (
-          <div style={{ flex: 1, minWidth: '180px' }}>
+          <div style={{ flex: 1.2, minWidth: '180px' }}>
             <select
               className="input-field"
               value={selectedDept}
@@ -711,7 +1139,7 @@ function ExamHistory({ user }) {
           </div>
         )}
 
-        <div style={{ flex: 1, minWidth: '140px' }}>
+        <div style={{ flex: 1, minWidth: '130px' }}>
           <select
             className="input-field"
             value={selectedSemester}
@@ -722,6 +1150,70 @@ function ExamHistory({ user }) {
             ))}
           </select>
         </div>
+
+        {/* Active Filter Badges / Quick Reset */}
+        {(selectedTeacher !== 'All' || selectedDept !== 'All' || selectedSemester !== 'All' || searchQuery) && (
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', width: '100%', flexWrap: 'wrap', paddingTop: '0.25rem' }}>
+            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Active Filters:</span>
+            {selectedTeacher !== 'All' && (
+              <span className="badge badge-info" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', background: 'rgba(99, 102, 241, 0.15)', color: 'var(--primary)', fontWeight: 600 }}>
+                👤 {selectedTeacher}
+                <button
+                  type="button"
+                  onClick={() => setSelectedTeacher('All')}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', padding: 0, fontSize: '0.85rem', lineHeight: 1 }}
+                  title="Remove teacher filter"
+                >✕</button>
+              </span>
+            )}
+            {selectedDept !== 'All' && (
+              <span className="badge badge-info" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                🏛️ {selectedDept}
+                <button
+                  type="button"
+                  onClick={() => setSelectedDept('All')}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', padding: 0, fontSize: '0.85rem', lineHeight: 1 }}
+                  title="Remove department filter"
+                >✕</button>
+              </span>
+            )}
+            {selectedSemester !== 'All' && (
+              <span className="badge badge-warning" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                📅 {selectedSemester}
+                <button
+                  type="button"
+                  onClick={() => setSelectedSemester('All')}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', padding: 0, fontSize: '0.85rem', lineHeight: 1 }}
+                  title="Remove semester filter"
+                >✕</button>
+              </span>
+            )}
+            {searchQuery && (
+              <span className="badge badge-neutral" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                🔍 "{searchQuery}"
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', padding: 0, fontSize: '0.85rem', lineHeight: 1 }}
+                  title="Clear search"
+                >✕</button>
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={() => {
+                setSelectedTeacher('All');
+                setSelectedDept('All');
+                setSelectedSemester('All');
+                setSearchQuery('');
+              }}
+              style={{ fontSize: '0.74rem', padding: '0.2rem 0.55rem' }}
+            >
+              Reset All
+            </button>
+          </div>
+        )}
 
         {/* Quick Status View Pills */}
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', width: '100%', borderTop: '1px solid var(--border-color)', paddingTop: '0.85rem', marginTop: '0.25rem' }}>
@@ -750,6 +1242,26 @@ function ExamHistory({ user }) {
             ⏳ Unattempted / Drafts ({conductedExams.filter(e => e.totalParticipants === 0).length})
           </button>
         </div>
+
+        {/* Informative notice when Unattempted / Drafts is active */}
+        {statusFilter === 'unattempted' && (
+          <div style={{ width: '100%', padding: '0.75rem 1rem', background: 'rgba(234, 179, 8, 0.12)', border: '1px solid rgba(234, 179, 8, 0.35)', borderRadius: '8px', marginTop: '0.65rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.65rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <span style={{ fontSize: '1.1rem' }}>ℹ️</span>
+              <span style={{ fontSize: '0.82rem', color: '#eab308', fontWeight: 500 }}>
+                You are currently viewing <strong>Unattempted / Future Scheduled Drafts</strong> ({conductedExams.filter(e => e.totalParticipants === 0).length} exams with 0 submissions).
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => setStatusFilter('with_submissions')}
+              style={{ fontSize: '0.78rem', padding: '0.3rem 0.75rem', fontWeight: 700 }}
+            >
+              👉 Switch to Conducted Exams with Submissions ({conductedExams.filter(e => e.totalParticipants > 0).length})
+            </button>
+          </div>
+        )}
       </div>
 
 
@@ -795,8 +1307,10 @@ function ExamHistory({ user }) {
                           ✓ {exam.submittedCount} Submissions ({exam.totalParticipants} Students)
                         </span>
                       ) : (
-                        <span className="badge badge-neutral" style={{ fontSize: '0.74rem', opacity: 0.7 }}>
-                          ⏳ Unattempted / Draft
+                        <span className="badge badge-neutral" style={{ fontSize: '0.74rem', opacity: 0.9, background: 'rgba(234, 179, 8, 0.12)', color: '#ca8a04', border: '1px solid rgba(234, 179, 8, 0.3)' }}>
+                          {exam.scheduleStart && new Date(exam.scheduleStart).getTime() > Date.now()
+                            ? '🗓️ Scheduled for Future'
+                            : '⏳ Unattempted / Draft'}
                         </span>
                       )}
                       <span className="badge badge-info" style={{ background: 'rgba(99, 102, 241, 0.1)', color: 'var(--primary)' }}>
@@ -809,7 +1323,27 @@ function ExamHistory({ user }) {
                       )}
                     </div>
 
-                    <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                    <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap', fontSize: '0.82rem', color: 'var(--text-secondary)', alignItems: 'center' }}>
+                      {exam.createdBy && exam.createdBy !== 'Faculty' && (
+                        <span
+                          onClick={() => setSelectedTeacher(exam.createdBy)}
+                          style={{
+                            cursor: 'pointer',
+                            color: 'var(--primary)',
+                            fontWeight: 600,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.25rem',
+                            background: selectedTeacher === exam.createdBy ? 'rgba(99, 102, 241, 0.25)' : 'rgba(99, 102, 241, 0.08)',
+                            padding: '0.15rem 0.5rem',
+                            borderRadius: '4px',
+                            border: '1px solid rgba(99, 102, 241, 0.25)'
+                          }}
+                          title={`Click to filter exams by ${exam.createdBy}`}
+                        >
+                          👤 <strong>Teacher:</strong> {exam.createdBy}
+                        </span>
+                      )}
                       <span>⏱️ <strong>Duration:</strong> {exam.durationMinutes} Mins</span>
                       {exam.scheduleStart && (
                         <span>📅 <strong>Scheduled:</strong> {formatDateTime(exam.scheduleStart)} {exam.scheduleEnd && `→ ${formatDateTime(exam.scheduleEnd)}`}</span>
@@ -1051,10 +1585,7 @@ function ExamHistory({ user }) {
                                     <button 
                                       className="btn btn-secondary" 
                                       style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem' }}
-                                      onClick={() => {
-                                        setReviewingParticipant(student);
-                                        setReviewExamGroup(exam);
-                                      }}
+                                      onClick={() => handleOpenReview(student, exam)}
                                     >
                                       📋 Review
                                     </button>
@@ -1135,54 +1666,234 @@ function ExamHistory({ user }) {
             {/* Question List */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               {(() => {
-                const paperQs = questions.filter(q => q.paperId === reviewingParticipant.paperId);
-                const att = reviewingParticipant.primaryAttempt || attempts.find(a => (a.studentId === reviewingParticipant.studentId || a.prnNumber === reviewingParticipant.prnNumber) && a.paperId === reviewingParticipant.paperId);
-                const answers = att?.answers || {};
+                const pId = reviewingParticipant.paperId || reviewingParticipant.primaryAttempt?.paperId;
+                const attId = reviewingParticipant.primaryAttempt?.id || reviewingParticipant.id;
+                const title = reviewingParticipant.paperTitle;
+                const matchingPaper = reviewExamGroup?.papers?.find(p =>
+                  (pId && p.id === pId) ||
+                  (title && p.title && (p.title.trim().toLowerCase() === title.trim().toLowerCase() || p.title.toLowerCase().includes(title.toLowerCase())))
+                );
+                const resolvedPId = matchingPaper?.id || pId;
 
-                if (paperQs.length === 0) return <p>No questions found for this paper.</p>;
+                const cachedQs = (resolvedPId && reviewQuestionsCache[resolvedPId]) ||
+                                 (pId && reviewQuestionsCache[pId]) ||
+                                 (attId && reviewQuestionsCache[attId]) ||
+                                 (title && reviewQuestionsCache[title]) ||
+                                 reviewQuestionsCache['resolved'] ||
+                                 [];
+
+                const paperQs = cachedQs.length > 0
+                  ? cachedQs
+                  : questions.filter(q => q.paperId === pId || (resolvedPId && q.paperId === resolvedPId));
+
+                if (reviewLoading && paperQs.length === 0) {
+                  return (
+                    <div style={{ textAlign: 'center', padding: '3rem 1rem' }}>
+                      <div style={{ fontSize: '2rem', marginBottom: '0.75rem' }}>⏳</div>
+                      <p style={{ color: 'var(--primary)', fontWeight: 600, margin: 0, fontSize: '0.95rem' }}>
+                        Loading question paper and student answers from master archive...
+                      </p>
+                      <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.35rem' }}>
+                        Fetching Set {reviewingParticipant.paperTitle || ''} questions &amp; evaluation keys.
+                      </p>
+                    </div>
+                  );
+                }
+
+                if (paperQs.length === 0) {
+                  return (
+                    <div style={{ textAlign: 'center', padding: '2.5rem 1rem', background: 'rgba(0,0,0,0.06)', borderRadius: '8px' }}>
+                      <p style={{ color: 'var(--text-secondary)', fontWeight: 600, margin: 0 }}>
+                        No questions found for this paper ({reviewingParticipant.paperTitle || 'Unknown Set'}).
+                      </p>
+                      <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', marginTop: '0.4rem' }}>
+                        Paper ID: <code>{pId || 'N/A'}</code>
+                      </p>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ marginTop: '0.75rem' }}
+                        onClick={() => handleOpenReview(reviewingParticipant, reviewExamGroup)}
+                      >
+                        🔄 Retry Loading Questions
+                      </button>
+                    </div>
+                  );
+                }
+
+                // Gather answers from all possible sources
+                const att = reviewingParticipant.primaryAttempt || attempts.find(a => (a.studentId === reviewingParticipant.studentId || a.prnNumber === reviewingParticipant.prnNumber) && a.paperId === pId);
+                let answers = reviewingParticipant.answers || att?.answers || {};
+                if (typeof answers === 'string') {
+                  try { answers = JSON.parse(answers); } catch (_) { answers = {}; }
+                }
+
+                // If answers empty, scan allAttempts for this student
+                if (Object.keys(answers).length === 0 && Array.isArray(reviewingParticipant.allAttempts)) {
+                  for (const a of reviewingParticipant.allAttempts) {
+                    let aAns = a.answers;
+                    if (typeof aAns === 'string') {
+                      try { aAns = JSON.parse(aAns); } catch (_) { aAns = {}; }
+                    }
+                    if (aAns && typeof aAns === 'object' && Object.keys(aAns).length > 0) {
+                      answers = aAns;
+                      break;
+                    }
+                  }
+                }
+
+                const getOptText = (opt) => {
+                  if (opt === undefined || opt === null) return '';
+                  if (typeof opt === 'string') return opt;
+                  if (typeof opt === 'object' && opt.text !== undefined) return opt.text;
+                  return String(opt);
+                };
 
                 return paperQs.map((q, idx) => {
-                  const studentAnsIdx = answers[q.id];
-                  const isUnanswered = studentAnsIdx === undefined;
-                  const isCorrect = !isUnanswered && studentAnsIdx === q.correctOptionIndex;
+                  const qId = q.id || q._id;
+                  const studentAnsIdx = (answers[qId] !== undefined)
+                    ? answers[qId]
+                    : (q._id && answers[q._id] !== undefined ? answers[q._id] : undefined);
+                  const isUnanswered = studentAnsIdx === undefined || studentAnsIdx === null;
+                  const correctIdx = q.correctOptionIndex !== undefined ? q.correctOptionIndex : q.correct_option_index;
+                  const isCorrect = !isUnanswered && Number(studentAnsIdx) === Number(correctIdx);
                   const qMarks = Number(q.marks) > 0 ? Number(q.marks) : 1;
-                  
-                  let bgColor = 'rgba(0,0,0,0.05)';
-                  let icon = '⬜';
+
+                  let cardBorder = '1px solid var(--border-color)';
+                  let cardBg = 'rgba(255, 255, 255, 0.02)';
+                  let badgeBg = 'rgba(255, 255, 255, 0.1)';
+                  let badgeText = '⚪ Unanswered';
+                  let badgeColor = 'var(--text-muted)';
+
                   if (!isUnanswered) {
-                    bgColor = isCorrect ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)';
-                    icon = isCorrect ? '✅' : '❌';
+                    if (isCorrect) {
+                      cardBorder = '1px solid rgba(16, 185, 129, 0.35)';
+                      cardBg = 'rgba(16, 185, 129, 0.05)';
+                      badgeBg = 'rgba(16, 185, 129, 0.2)';
+                      badgeText = `✓ Correct (+${qMarks} Mark${qMarks > 1 ? 's' : ''})`;
+                      badgeColor = 'var(--color-success)';
+                    } else {
+                      cardBorder = '1px solid rgba(239, 68, 68, 0.35)';
+                      cardBg = 'rgba(239, 68, 68, 0.05)';
+                      badgeBg = 'rgba(239, 68, 68, 0.2)';
+                      badgeText = `✗ Incorrect (0 / ${qMarks})`;
+                      badgeColor = 'var(--color-danger)';
+                    }
                   }
 
-                  const studentText = isUnanswered ? 'Not answered' : q.options[studentAnsIdx]?.text;
-                  const correctText = q.options[q.correctOptionIndex]?.text;
-
                   return (
-                    <div key={q.id} style={{
-                      background: bgColor, padding: '1rem', borderRadius: '8px', border: '1px solid var(--border-color)'
-                    }}>
-                      <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-start' }}>
-                        <span style={{ fontSize: '1.2rem', lineHeight: 1 }}>{icon}</span>
-                        <div style={{ flex: 1 }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '4px' }}>
-                            <p style={{ margin: 0, fontWeight: 600 }}>
-                              Q{idx + 1}. {q.questionText.length > 120 ? q.questionText.substring(0, 120) + '...' : q.questionText}
-                            </p>
-                            <span className="badge badge-info" style={{ fontSize: '0.72rem' }}>
-                              {isCorrect ? `+${qMarks}` : '0'} / {qMarks} Marks
-                            </span>
-                          </div>
-                          <div style={{ fontSize: '0.9rem' }}>
-                            <div style={{ color: isUnanswered ? 'var(--text-muted)' : (isCorrect ? 'var(--color-success)' : 'var(--color-danger)') }}>
-                              <strong>Student's Answer:</strong> {studentText}
-                            </div>
-                            {!isCorrect && !isUnanswered && (
-                              <div style={{ color: 'var(--color-success)', marginTop: '0.25rem' }}>
-                                <strong>Correct Answer:</strong> {correctText}
-                              </div>
-                            )}
-                          </div>
+                    <div
+                      key={qId || idx}
+                      style={{
+                        background: cardBg,
+                        border: cardBorder,
+                        borderRadius: '10px',
+                        padding: '1.25rem',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.75rem'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '1rem', flexWrap: 'wrap' }}>
+                        <div style={{ fontWeight: 600, fontSize: '0.95rem', color: 'var(--text-primary)', flex: 1 }}>
+                          <span style={{ color: 'var(--primary)', marginRight: '0.5rem' }}>Q{idx + 1}.</span>
+                          {q.questionText}
                         </div>
+                        <span
+                          className="badge"
+                          style={{
+                            background: badgeBg,
+                            color: badgeColor,
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                            padding: '0.25rem 0.6rem',
+                            borderRadius: '6px'
+                          }}
+                        >
+                          {badgeText}
+                        </span>
+                      </div>
+
+                      {q.questionImageUrl && (
+                        <div style={{ margin: '0.25rem 0' }}>
+                          <img
+                            src={q.questionImageUrl}
+                            alt={`Question ${idx + 1} diagram`}
+                            style={{ maxWidth: '100%', maxHeight: '220px', borderRadius: '6px', border: '1px solid var(--border-color)' }}
+                          />
+                        </div>
+                      )}
+
+                      {/* Render All Options with Clear Badges */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', marginTop: '0.25rem' }}>
+                        {Array.isArray(q.options) && q.options.map((opt, optIdx) => {
+                          const isSelected = !isUnanswered && Number(studentAnsIdx) === optIdx;
+                          const isThisCorrect = Number(correctIdx) === optIdx;
+
+                          let optBg = 'rgba(255, 255, 255, 0.03)';
+                          let optBorder = '1px solid var(--border-color)';
+                          let optColor = 'var(--text-secondary)';
+
+                          if (isThisCorrect) {
+                            optBg = 'rgba(16, 185, 129, 0.12)';
+                            optBorder = '1px solid rgba(16, 185, 129, 0.4)';
+                            optColor = 'var(--color-success)';
+                          } else if (isSelected && !isCorrect) {
+                            optBg = 'rgba(239, 68, 68, 0.12)';
+                            optBorder = '1px solid rgba(239, 68, 68, 0.4)';
+                            optColor = 'var(--color-danger)';
+                          }
+
+                          return (
+                            <div
+                              key={optIdx}
+                              style={{
+                                padding: '0.55rem 0.85rem',
+                                borderRadius: '6px',
+                                border: optBorder,
+                                background: optBg,
+                                fontSize: '0.86rem',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '0.6rem',
+                                color: optColor
+                              }}
+                            >
+                              <span style={{ fontWeight: 700, width: '22px' }}>
+                                {String.fromCharCode(65 + optIdx)}.
+                              </span>
+                              <span style={{ flex: 1 }}>{getOptText(opt)}</span>
+                              {isSelected && (
+                                <span
+                                  className="badge"
+                                  style={{
+                                    fontSize: '0.7rem',
+                                    padding: '0.2rem 0.5rem',
+                                    background: isThisCorrect ? '#10b981' : '#ef4444',
+                                    color: '#fff',
+                                    fontWeight: 700
+                                  }}
+                                >
+                                  {isThisCorrect ? '✓ Student Choice' : '✗ Student Choice'}
+                                </span>
+                              )}
+                              {!isSelected && isThisCorrect && (
+                                <span
+                                  className="badge"
+                                  style={{
+                                    fontSize: '0.7rem',
+                                    padding: '0.2rem 0.5rem',
+                                    background: 'rgba(16, 185, 129, 0.2)',
+                                    color: 'var(--color-success)',
+                                    fontWeight: 700
+                                  }}
+                                >
+                                  ✓ Correct Answer
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
                   );

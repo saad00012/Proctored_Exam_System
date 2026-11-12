@@ -499,7 +499,7 @@ function ExamImport({ user, onClose, onImported }) {
         }
       }
 
-      const examRef = await addDoc(collection(db, 'exams'), {
+      const examDocData = {
         name: parsedData.examName,
         subject: finalSubject,
         department: parsedData.department || user?.department || 'Computer Science & Engineering',
@@ -509,16 +509,21 @@ function ExamImport({ user, onClose, onImported }) {
         scheduleEnd: parsedData.scheduleEnd,
         passingPercentage: parsedData.passingPercentage || 40,
         status: 'draft',
+        isVisible: false,
+        isHidden: true,
         createdAt: new Date().toISOString(),
         importedFrom: 'excel',
         createdById: user?.uid || null,
         createdBy: user?.name || user?.email || 'Teacher',
         createdByEmail: user?.email || null
-      });
+      };
 
+      const examRef = await addDoc(collection(db, 'exams'), examDocData);
+
+      const createdPapersList = [];
       for (const setName of SET_NAMES) {
         const qs = parsedData.sets[setName]; if (!qs || qs.length === 0) continue;
-        const paperRef = await addDoc(collection(db, 'papers'), {
+        const paperDocData = {
           title: setName,
           examId: examRef.id,
           subject: finalSubject,
@@ -529,11 +534,15 @@ function ExamImport({ user, onClose, onImported }) {
           scheduleEnd: parsedData.scheduleEnd,
           passingPercentage: parsedData.passingPercentage || 40,
           status: 'draft',
+          isVisible: false,
+          isHidden: true,
           createdAt: new Date().toISOString(),
           createdById: user?.uid || null,
           createdBy: user?.name || user?.email || 'Teacher',
           createdByEmail: user?.email || null
-        });
+        };
+        const paperRef = await addDoc(collection(db, 'papers'), paperDocData);
+        createdPapersList.push({ id: paperRef.id, ...paperDocData });
         await Promise.all(qs.map((q, idx) => addDoc(collection(db, 'questions'), {
           paperId: paperRef.id,
           questionText: q.questionText,
@@ -545,7 +554,11 @@ function ExamImport({ user, onClose, onImported }) {
           department: parsedData.department || user?.department || 'Computer Science & Engineering'
         })));
       }
-      setStep(3); if (onImported) onImported();
+      setStep(3);
+      if (onImported) onImported({
+        exam: { id: examRef.id, ...examDocData },
+        papers: createdPapersList
+      });
     } catch (err) { setErrors(['Import failed: ' + err.message]); }
     finally { setLoading(false); }
   };

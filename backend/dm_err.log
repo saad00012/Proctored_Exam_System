@@ -1,0 +1,5 @@
+Started checkDiscreteMathExam...
+Error: error: column "exam_title" does not exist
+    at C:\Users\Admin\Desktop\Major Projects\Proctored Exam app\backend\node_modules\pg-pool\index.js:45:11
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async checkDiscreteMathExam (C:\Users\Admin\Desktop\Major Projects\Proctored Exam app\backend\src\services\checkDiscreteMath.js:30:23)

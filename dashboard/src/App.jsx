@@ -59,6 +59,7 @@ function App() {
   };
   const [policyLoading, setPolicyLoading] = useState(false);
   const [dbActionLoading, setDbActionLoading] = useState(false);
+  const [adminSubTab, setAdminSubTab] = useState('policies'); // 'policies' | 'maintenance' | 'app_updates' | 'danger_zone'
 
   // Path detection for public /download or /apps portal
   const [currentPath, setCurrentPath] = useState(window.location.pathname.toLowerCase());
@@ -157,7 +158,6 @@ function App() {
 
   // ── Role-Based System Maintenance Mode State & Handlers ──────────────
   const [maintLoading, setMaintLoading] = useState(false);
-  const maintenanceLoading = maintLoading; // alias to prevent any undeclared variable references
   const [maintForm, setMaintForm] = useState({
     enabled: false,
     message: 'System upgrade in progress. Regular services will resume shortly.',
@@ -462,127 +462,143 @@ function App() {
         <nav style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', flex: 1 }}>
           <p className="sidebar-section-label">Monitor & Insights</p>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'overview' ? 'active' : ''}`}
             onClick={() => handleTabChange('overview')}
           >
-            <span className="sidebar-icon">📊</span> Overview
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">📊</span> Overview
+          </button>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'live' ? 'active' : ''}`}
             onClick={() => handleTabChange('live')}
           >
-            <span className="sidebar-icon">📡</span> Live Monitor
+            <span className="sidebar-icon" aria-hidden="true">📡</span> Live Monitor
             {metrics.activeExams > 0 && (
               <span className="badge badge-success" style={{ marginLeft: 'auto', fontSize: '0.7rem' }}>
                 <span className="live-pulse-dot" style={{ width: '5px', height: '5px', marginRight: '3px' }}></span>
                 {metrics.activeExams} Active
               </span>
             )}
-          </div>
+          </button>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'history' ? 'active' : ''}`}
             onClick={() => handleTabChange('history')}
           >
-            <span className="sidebar-icon">📚</span> Exam History
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">📚</span> Exam History
+          </button>
 
           <p className="sidebar-section-label" style={{ marginTop: '0.85rem' }}>Exams & Question Bank</p>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'papers' ? 'active' : ''}`}
             onClick={() => handleTabChange('papers')}
           >
-            <span className="sidebar-icon">📝</span> Question Papers
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">📝</span> Question Papers
+          </button>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'questionbank' ? 'active' : ''}`}
             onClick={() => handleTabChange('questionbank')}
           >
-            <span className="sidebar-icon">📖</span> Question Bank
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">📖</span> Question Bank
+          </button>
 
           <p className="sidebar-section-label" style={{ marginTop: '0.85rem' }}>Students & Faculty</p>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'students' ? 'active' : ''}`}
             onClick={() => handleTabChange('students')}
           >
-            <span className="sidebar-icon">👥</span> Students Directory
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">👥</span> Students Directory
+          </button>
 
           {!isSuperAdmin && (
-            <div
+            <button
+              type="button"
               className={`sidebar-link ${activeTab === 'users' ? 'active' : ''}`}
               onClick={() => handleTabChange('users')}
             >
-              <span className="sidebar-icon">🎓</span> Manage Students
-            </div>
+              <span className="sidebar-icon" aria-hidden="true">🎓</span> Manage Students
+            </button>
           )}
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'settings' ? 'active' : ''}`}
             onClick={() => handleTabChange('settings')}
           >
-            <span className="sidebar-icon">⚙️</span> Faculty Settings
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">⚙️</span> Faculty Settings
+          </button>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'download' ? 'active' : ''}`}
             onClick={() => handleTabChange('download')}
           >
-            <span className="sidebar-icon">📲</span> Download App
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">📲</span> Download App
+          </button>
 
-          <div
+          <button
+            type="button"
             className={`sidebar-link ${activeTab === 'help' ? 'active' : ''}`}
             onClick={() => handleTabChange('help')}
           >
-            <span className="sidebar-icon">❓</span> Help & Support
-          </div>
+            <span className="sidebar-icon" aria-hidden="true">❓</span> Help & Support
+          </button>
 
           {isSuperAdmin && (
             <>
               <p className="sidebar-section-label" style={{ marginTop: '0.85rem' }}>Super Admin Suite</p>
-              <div
+              <button
+                type="button"
                 className={`sidebar-link ${activeTab === 'users' ? 'active' : ''}`}
                 onClick={() => handleTabChange('users')}
               >
-                <span className="sidebar-icon">🔐</span> User Management
-              </div>
-              <div
+                <span className="sidebar-icon" aria-hidden="true">🔐</span> User Management
+              </button>
+              <button
+                type="button"
                 className={`sidebar-link ${activeTab === 'archive' ? 'active' : ''}`}
                 onClick={() => handleTabChange('archive')}
               >
-                <span className="sidebar-icon">🏛️</span> Archive Vault
-              </div>
-              <div
+                <span className="sidebar-icon" aria-hidden="true">🏛️</span> Archive Vault
+              </button>
+              <button
+                type="button"
                 className={`sidebar-link ${activeTab === 'auditlog' ? 'active' : ''}`}
                 onClick={() => handleTabChange('auditlog')}
               >
-                <span className="sidebar-icon">📋</span> Audit Log
-              </div>
-              <div
+                <span className="sidebar-icon" aria-hidden="true">📋</span> Audit Log
+              </button>
+              <button
+                type="button"
                 className={`sidebar-link ${activeTab === 'broadcast' ? 'active' : ''}`}
                 onClick={() => handleTabChange('broadcast')}
               >
-                <span className="sidebar-icon">📢</span> Broadcast Notice
-              </div>
-              <div
+                <span className="sidebar-icon" aria-hidden="true">📢</span> Broadcast Notice
+              </button>
+              <button
+                type="button"
                 className={`sidebar-link ${activeTab === 'maintenance' ? 'active' : ''}`}
                 onClick={() => handleTabChange('maintenance')}
               >
-                <span className="sidebar-icon">🗄️</span> Database & Policies
-              </div>
-              <div
+                <span className="sidebar-icon" aria-hidden="true">🗄️</span> Database & Policies
+              </button>
+              <button
+                type="button"
                 className={`sidebar-link ${activeTab === 'analytics' ? 'active' : ''}`}
                 onClick={() => handleTabChange('analytics')}
               >
-                <span className="sidebar-icon">📊</span> Resource Consumption
-              </div>
+                <span className="sidebar-icon" aria-hidden="true">📊</span> Resource Consumption
+              </button>
             </>
           )}
         </nav>
@@ -728,83 +744,78 @@ function App() {
                 color: 'var(--text-primary)'
               }}
             >
-              {activeTab === 'live'
-                ? '📡 Live Proctoring Monitor'
-                : activeTab === 'papers'
-                ? '📝 Question Papers & Sets'
-                : activeTab === 'students'
-                ? '👥 Student Directory'
-                : activeTab === 'history'
-                ? '📚 Exam History & Results'
-                : activeTab === 'settings'
-                ? '⚙️ Faculty Teaching Settings'
-                : activeTab === 'users'
-                ? (isSuperAdmin ? '🔐 User Management' : '🎓 Department Student Management')
-                : activeTab === 'auditlog'
-                ? '📋 Security & Audit Trail'
-                : activeTab === 'broadcast'
-                ? '📢 Faculty Broadcast Notice'
-                : activeTab === 'questionbank'
-                ? '📖 Central Question Bank'
-                : activeTab === 'download'
-                ? '📲 Student App Download Portal'
-                : activeTab === 'help'
-                ? '❓ Help & Support Center'
-                : activeTab === 'maintenance'
-                ? '🗄️ Database & Policy Administration'
-                : '📊 Examination Overview'}
+              {{
+                live: '📡 Live Proctoring Monitor',
+                papers: '📝 Question Papers & Sets',
+                students: '👥 Student Directory',
+                history: '📚 Exam History & Results',
+                settings: '⚙️ Faculty Teaching Settings',
+                users: isSuperAdmin ? '🔐 User Management' : '🎓 Department Student Management',
+                archive: '🏛️ Archive Vault',
+                auditlog: '📋 Security & Audit Trail',
+                broadcast: '📢 Faculty Broadcast Notice',
+                questionbank: '📖 Central Question Bank',
+                download: '📲 Student App Download Portal',
+                help: '❓ Help & Support Center',
+                maintenance: '🗄️ Database & Policy Administration',
+                analytics: '📊 Resource Consumption',
+                overview: '📊 Examination Overview'
+              }[activeTab] || '📊 Examination Overview'}
             </h1>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            {isSuperAdmin && (
-              <div style={{ display: 'flex', alignItems: 'center', background: 'rgba(255,255,255,0.06)', borderRadius: '20px', padding: '0.15rem 0.25rem', border: '1px solid var(--border-color)' }}>
-                <button
-                  type="button"
-                  onClick={() => setActiveDataSource('firebase')}
-                  style={{
-                    background: activeDataSource === 'firebase' ? 'linear-gradient(135deg, #10b981, #059669)' : 'transparent',
-                    color: activeDataSource === 'firebase' ? '#fff' : 'var(--text-muted)',
-                    border: 'none',
-                    borderRadius: '16px',
-                    padding: '0.3rem 0.75rem',
-                    fontSize: '0.78rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '0.35rem',
-                    transition: 'all 0.2s ease',
-                    boxShadow: activeDataSource === 'firebase' ? '0 2px 8px rgba(16, 185, 129, 0.4)' : 'none'
-                  }}
-                  title="Switch Main Dashboard to Live Firebase (Today's live exams & active proctoring)"
-                >
-                  <span style={{ fontSize: '0.75rem' }}>🟢</span> Firebase Live
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveDataSource('supabase')}
-                  style={{
-                    background: activeDataSource === 'supabase' ? 'linear-gradient(135deg, #3b82f6, #1d4ed8)' : 'transparent',
-                    color: activeDataSource === 'supabase' ? '#fff' : 'var(--text-muted)',
-                    border: 'none',
-                    borderRadius: '16px',
-                    padding: '0.3rem 0.75rem',
-                    fontSize: '0.78rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '0.35rem',
-                    transition: 'all 0.2s ease',
-                    boxShadow: activeDataSource === 'supabase' ? '0 2px 8px rgba(59, 130, 246, 0.4)' : 'none'
-                  }}
-                  title="Switch Main Dashboard to Supabase Master Cold Archive (7,247 past submissions, 171 exams)"
-                >
-                  <span style={{ fontSize: '0.75rem' }}>🏛️</span> Supabase Archive
-                  {isSupabaseLoading && <span style={{ fontSize: '0.7rem' }}>⏳</span>}
-                </button>
-              </div>
-            )}
+            {/* Unified Data Source Switcher - Available to both Super Admins & Faculty */}
+            <div style={{ display: 'flex', alignItems: 'center', background: 'rgba(255,255,255,0.06)', borderRadius: '20px', padding: '0.15rem 0.25rem', border: '1px solid var(--border-color)' }}>
+              <button
+                type="button"
+                onClick={() => setActiveDataSource('firebase')}
+                style={{
+                  background: activeDataSource === 'firebase' ? 'linear-gradient(135deg, #10b981, #059669)' : 'transparent',
+                  color: activeDataSource === 'firebase' ? '#fff' : 'var(--text-muted)',
+                  border: 'none',
+                  borderRadius: '16px',
+                  padding: '0.3rem 0.75rem',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.35rem',
+                  transition: 'all 0.2s ease',
+                  boxShadow: activeDataSource === 'firebase' ? '0 2px 8px rgba(16, 185, 129, 0.4)' : 'none'
+                }}
+                title={isSuperAdmin 
+                  ? "Switch Main Dashboard to Live Firebase (Today's live exams & active proctoring)"
+                  : "View Today's Live Active Exams (Rolling 24h real-time proctoring)"}
+              >
+                <span style={{ fontSize: '0.75rem' }}>🟢</span> {isSuperAdmin ? 'Firebase Live' : 'Live Today (24h)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDataSource('supabase')}
+                style={{
+                  background: activeDataSource === 'supabase' ? 'linear-gradient(135deg, #3b82f6, #1d4ed8)' : 'transparent',
+                  color: activeDataSource === 'supabase' ? '#fff' : 'var(--text-muted)',
+                  border: 'none',
+                  borderRadius: '16px',
+                  padding: '0.3rem 0.75rem',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.35rem',
+                  transition: 'all 0.2s ease',
+                  boxShadow: activeDataSource === 'supabase' ? '0 2px 8px rgba(59, 130, 246, 0.4)' : 'none'
+                }}
+                title={isSuperAdmin
+                  ? "Switch Main Dashboard to Supabase Master Cold Archive (All historical submissions with 0 Firebase read charges)"
+                  : "View All Past Examinations & Results from Supabase Archive (0 Firebase read quota charges)"}
+              >
+                <span style={{ fontSize: '0.75rem' }}>🏛️</span> {isSuperAdmin ? 'Supabase Archive' : 'All History (0 Reads)'}
+                {isSupabaseLoading && <span style={{ fontSize: '0.7rem' }}>⏳</span>}
+              </button>
+            </div>
 
             {/* Live Sync Status & Sleep Mode Toggle */}
             {isLiveSyncActive ? (
@@ -1053,45 +1064,6 @@ function App() {
         {/* Tab Views */}
         {activeTab === 'overview' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
-            {isSuperAdmin && (
-              <div style={{
-                background: 'linear-gradient(135deg, rgba(239, 68, 68, 0.15), rgba(185, 28, 28, 0.05))',
-                border: '1px solid rgba(239, 68, 68, 0.4)',
-                borderRadius: '12px',
-                padding: '1rem 1.25rem',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: '1rem'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
-                  <span style={{ fontSize: '1.6rem' }}>🚨</span>
-                  <div>
-                    <strong style={{ color: '#ef4444', fontSize: '0.95rem' }}>Action Requested: Purge Violations from Firebase</strong>
-                    <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-                      All violation telemetry records are safely preserved in your local backup. Click below to delete them from live Firebase Firestore.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={handleClearAllViolations}
-                  disabled={dbActionLoading}
-                  style={{
-                    background: '#dc2626',
-                    borderColor: '#b91c1c',
-                    padding: '0.55rem 1.2rem',
-                    fontWeight: 700,
-                    whiteSpace: 'nowrap'
-                  }}
-                >
-                  {dbActionLoading ? '⏳ Deleting Violations...' : '🗑️ Delete All Violations from Firebase Now'}
-                </button>
-              </div>
-            )}
-
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '1rem', marginBottom: '0.25rem' }}>
                 <h2 className="gradient-text" style={{ fontSize: '1.8rem', fontWeight: 700, margin: 0 }}>
@@ -1193,7 +1165,7 @@ function App() {
               <div className="stat-card">
                 <div className="flex-between">
                   <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 500 }}>
-                    {activeDataSource === 'supabase' ? 'Active Live Exams' : 'Active Live Exams'}
+                    {activeDataSource === 'supabase' ? 'Archived Master Sessions' : 'Active Live Exams'}
                   </span>
                   <span className={`badge ${activeDataSource === 'supabase' ? 'badge-neutral' : 'badge-success'}`}>
                     {activeDataSource === 'supabase' ? 'Archived' : 'Live'}
@@ -1389,305 +1361,453 @@ function App() {
 
         {activeTab === 'maintenance' && isSuperAdmin && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem', textAlign: 'left' }}>
-            <div>
-              <h2 className="gradient-text" style={{ fontSize: '2rem', marginBottom: '0.5rem' }}>
-                Database & Policy Administration
-              </h2>
-              <p style={{ color: 'var(--text-secondary)' }}>
-                Configure academic departments, global exam policies, timeouts, and clean databases.
-              </p>
-            </div>
-
-            {/* System Maintenance Control Panel */}
-            <div className="glass-card" style={{
-              borderLeft: maintForm.enabled ? '4px solid #f59e0b' : '4px solid #10b981',
-              background: maintForm.enabled ? 'rgba(245, 158, 11, 0.05)' : 'var(--glass-bg)'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.75rem' }}>
-                <div>
-                  <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    🛠️ System Maintenance Mode
-                    <span style={{
-                      fontSize: '0.75rem',
-                      fontWeight: 600,
-                      padding: '0.2rem 0.6rem',
-                      borderRadius: '12px',
-                      background: maintForm.enabled ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)',
-                      color: maintForm.enabled ? '#ef4444' : '#10b981',
-                      border: maintForm.enabled ? '1px solid rgba(239, 68, 68, 0.3)' : '1px solid rgba(16, 185, 129, 0.3)'
-                    }}>
-                      {maintForm.enabled ? '● MAINTENANCE ACTIVE (STUDENTS & FACULTY BLOCKED)' : '● NORMAL OPERATIONAL'}
-                    </span>
-                  </h3>
-                  <p style={{ margin: '0.25rem 0 0 0', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                    When active, the exam system is completely offline for students & faculty (returns HTTP 503). <strong>Administrators have uninterrupted full access.</strong>
-                  </p>
-                </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+              <div>
+                <h2 className="gradient-text" style={{ fontSize: '2rem', margin: '0 0 0.35rem 0' }}>
+                  ⚙️ Admin Control Center
+                </h2>
+                <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.9rem' }}>
+                  Manage institutional departments, exam policies, maintenance mode, APK updates, and database maintenance.
+                </p>
               </div>
 
-              <form onSubmit={handleSaveMaintenanceSettings} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.75rem',
-                  padding: '0.75rem 1rem',
-                  borderRadius: '8px',
-                  background: maintForm.enabled ? 'rgba(239, 68, 68, 0.08)' : 'var(--bg-secondary)',
-                  border: '1px solid var(--border-color)'
-                }}>
-                  <input
-                    type="checkbox"
-                    id="maintToggle"
-                    style={{ width: '1.25rem', height: '1.25rem', cursor: 'pointer', accentColor: '#f59e0b' }}
-                    checked={maintForm.enabled}
-                    onChange={(e) => setMaintForm(prev => ({ ...prev, enabled: e.target.checked }))}
-                  />
-                  <label htmlFor="maintToggle" style={{ cursor: 'pointer', fontWeight: 600, fontSize: '0.95rem' }}>
-                    {maintForm.enabled ? 'Disable normal access for Faculty & Students' : 'Enable System Maintenance Mode'}
-                  </label>
+              {/* Sub-tab Pill Navigation */}
+              <div style={{
+                display: 'inline-flex',
+                background: 'rgba(255,255,255,0.06)',
+                borderRadius: '24px',
+                padding: '0.25rem',
+                border: '1px solid var(--border-color)',
+                flexWrap: 'wrap',
+                gap: '0.25rem'
+              }}>
+                <button
+                  type="button"
+                  onClick={() => setAdminSubTab('policies')}
+                  style={{
+                    background: adminSubTab === 'policies' ? 'var(--primary)' : 'transparent',
+                    color: adminSubTab === 'policies' ? '#fff' : 'var(--text-secondary)',
+                    border: 'none',
+                    borderRadius: '20px',
+                    padding: '0.45rem 1rem',
+                    fontSize: '0.82rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  🏛️ Departments &amp; Policies
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminSubTab('maintenance')}
+                  style={{
+                    background: adminSubTab === 'maintenance' ? (maintForm.enabled ? '#f59e0b' : 'var(--primary)') : 'transparent',
+                    color: adminSubTab === 'maintenance' ? '#fff' : 'var(--text-secondary)',
+                    border: 'none',
+                    borderRadius: '20px',
+                    padding: '0.45rem 1rem',
+                    fontSize: '0.82rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  🛠️ Maintenance Mode {maintForm.enabled && '●'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminSubTab('app_updates')}
+                  style={{
+                    background: adminSubTab === 'app_updates' ? 'var(--primary)' : 'transparent',
+                    color: adminSubTab === 'app_updates' ? '#fff' : 'var(--text-secondary)',
+                    border: 'none',
+                    borderRadius: '20px',
+                    padding: '0.45rem 1rem',
+                    fontSize: '0.82rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  📱 App &amp; APK Updates
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminSubTab('danger_zone')}
+                  style={{
+                    background: adminSubTab === 'danger_zone' ? '#dc2626' : 'transparent',
+                    color: adminSubTab === 'danger_zone' ? '#fff' : '#f87171',
+                    border: 'none',
+                    borderRadius: '20px',
+                    padding: '0.45rem 1rem',
+                    fontSize: '0.82rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    transition: 'all 0.15s ease'
+                  }}
+                >
+                  ⚠️ Danger Zone
+                </button>
+              </div>
+            </div>
+
+            {/* Sub-tab 1: Departments & Policies */}
+            {adminSubTab === 'policies' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                <DepartmentManagement />
+
+                <div className="glass-card" style={{ padding: '1.75rem' }}>
+                  <h3 style={{ margin: '0 0 1rem 0', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    ⚙️ Global Exam Policies
+                  </h3>
+                  <p style={{ color: 'var(--text-secondary)', fontSize: '0.86rem', marginBottom: '1.25rem' }}>
+                    Standard system-wide defaults applied when creating exams across departments.
+                  </p>
+                  <form onSubmit={handleSavePolicies} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1.25rem', alignItems: 'end' }}>
+                    <div>
+                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                        Default Exam Duration (Minutes)
+                      </label>
+                      <input
+                        type="number"
+                        className="input-field"
+                        value={defaultDuration}
+                        onChange={(e) => setDefaultDuration(e.target.value)}
+                        min="5"
+                        max="180"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                        Violation Warning Threshold (Lockout Limit)
+                      </label>
+                      <input
+                        type="number"
+                        className="input-field"
+                        value={warningThreshold}
+                        onChange={(e) => setWarningThreshold(e.target.value)}
+                        min="1"
+                        max="10"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <button type="submit" className="btn btn-primary" style={{ padding: '0.65rem 1.25rem', fontWeight: 600 }} disabled={policyLoading}>
+                        {policyLoading ? 'Saving...' : '💾 Save Global Policies'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Sub-tab 2: System Maintenance Mode */}
+            {adminSubTab === 'maintenance' && (
+              <div className="glass-card" style={{
+                borderLeft: maintForm.enabled ? '4px solid #f59e0b' : '4px solid #10b981',
+                background: maintForm.enabled ? 'rgba(245, 158, 11, 0.05)' : 'var(--glass-bg)',
+                padding: '1.75rem'
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.85rem', flexWrap: 'wrap', gap: '0.75rem' }}>
+                  <div>
+                    <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      🛠️ System Maintenance Mode
+                      <span style={{
+                        fontSize: '0.75rem',
+                        fontWeight: 600,
+                        padding: '0.2rem 0.6rem',
+                        borderRadius: '12px',
+                        background: maintForm.enabled ? 'rgba(239, 68, 68, 0.15)' : 'rgba(16, 185, 129, 0.15)',
+                        color: maintForm.enabled ? '#ef4444' : '#10b981',
+                        border: maintForm.enabled ? '1px solid rgba(239, 68, 68, 0.3)' : '1px solid rgba(16, 185, 129, 0.3)'
+                      }}>
+                        {maintForm.enabled ? '● MAINTENANCE ACTIVE (PORTAL & APP LOCKED)' : '● NORMAL OPERATIONAL'}
+                      </span>
+                    </h3>
+                    <p style={{ margin: '0.35rem 0 0 0', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                      When active, the exam system is offline for students & faculty (returns HTTP 503). <strong>Administrators have uninterrupted full access.</strong>
+                    </p>
+                  </div>
                 </div>
 
-                <div className="grid-cols-2" style={{ gap: '1rem' }}>
+                <form onSubmit={handleSaveMaintenanceSettings} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.75rem',
+                    padding: '0.85rem 1rem',
+                    borderRadius: '8px',
+                    background: maintForm.enabled ? 'rgba(239, 68, 68, 0.08)' : 'var(--bg-secondary)',
+                    border: '1px solid var(--border-color)'
+                  }}>
+                    <input
+                      type="checkbox"
+                      id="maintToggle"
+                      style={{ width: '1.25rem', height: '1.25rem', cursor: 'pointer', accentColor: '#f59e0b' }}
+                      checked={maintForm.enabled}
+                      onChange={(e) => setMaintForm(prev => ({ ...prev, enabled: e.target.checked }))}
+                    />
+                    <label htmlFor="maintToggle" style={{ cursor: 'pointer', fontWeight: 600, fontSize: '0.95rem' }}>
+                      {maintForm.enabled ? 'Disable normal access for Faculty & Students' : 'Enable System Maintenance Mode'}
+                    </label>
+                  </div>
+
+                  <div className="grid-cols-2" style={{ gap: '1.25rem' }}>
+                    <div>
+                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                        Maintenance Notice to Faculty & Students
+                      </label>
+                      <textarea
+                        className="input-field"
+                        rows="3"
+                        value={maintForm.message}
+                        onChange={(e) => setMaintForm(prev => ({ ...prev, message: e.target.value }))}
+                        placeholder="e.g. System is undergoing scheduled maintenance. Please check back later."
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                        Estimated Completion Time / Message
+                      </label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        value={maintForm.estimatedEndTime}
+                        onChange={(e) => setMaintForm(prev => ({ ...prev, estimatedEndTime: e.target.value }))}
+                        placeholder="e.g. Today at 2:00 PM IST or in 45 minutes"
+                      />
+                      <small style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', marginTop: '0.35rem', display: 'block' }}>
+                        Shown to students on app launch & portal login attempts.
+                      </small>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.5rem' }}>
+                    {maintForm.enabled && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ background: 'rgba(16, 185, 129, 0.1)', color: '#10b981', border: '1px solid rgba(16, 185, 129, 0.3)', padding: '0.6rem 1.25rem', fontWeight: 600 }}
+                        disabled={maintLoading}
+                        onClick={() => handleSaveMaintenanceSettings(null, false)}
+                      >
+                        Turn Off Maintenance
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={maintLoading}
+                      style={{ background: maintForm.enabled ? '#f59e0b' : 'var(--primary)', borderColor: maintForm.enabled ? '#f59e0b' : 'var(--primary)', padding: '0.6rem 1.5rem', fontWeight: 600 }}
+                    >
+                      {maintLoading ? 'Saving...' : maintForm.enabled ? '⚠️ Update Active Maintenance' : '💾 Save Maintenance Settings'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {/* Sub-tab 3: App & APK Updates */}
+            {adminSubTab === 'app_updates' && (
+              <div className="glass-card" style={{ padding: '1.75rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                    📱 App Version &amp; Update Controls
+                  </h3>
+                  <span className={`badge ${appVersionConfig.forceUpdate ? 'badge-danger' : 'badge-success'}`}>
+                    {appVersionConfig.forceUpdate ? '🔒 Mandatory Force Update Active' : '🟢 Normal Mode (No Lockout)'}
+                  </span>
+                </div>
+                <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: '1.5rem' }}>
+                  Control student APK updates. When <strong>Force Update</strong> is enabled, any student running an app version below the minimum required version code will be locked out with a mandatory update screen.
+                </p>
+
+                <form onSubmit={handleSaveAppVersion} style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
+                    <div>
+                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                        Minimum Required Version Code
+                      </label>
+                      <input
+                        type="number"
+                        className="input-field"
+                        value={appVersionConfig.minRequiredVersionCode}
+                        onChange={(e) => setAppVersionConfig({ ...appVersionConfig, minRequiredVersionCode: parseInt(e.target.value) || 1 })}
+                        min="1"
+                        required
+                      />
+                      <small style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                        Apps with Version Code below this will be blocked if Force Update is ON.
+                      </small>
+                    </div>
+
+                    <div>
+                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                        Latest Released Version Code
+                      </label>
+                      <input
+                        type="number"
+                        className="input-field"
+                        value={appVersionConfig.latestVersionCode}
+                        onChange={(e) => setAppVersionConfig({ ...appVersionConfig, latestVersionCode: parseInt(e.target.value) || 1 })}
+                        min="1"
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                        Latest Version Name (e.g., 2.0.1)
+                      </label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        value={appVersionConfig.latestVersionName}
+                        onChange={(e) => setAppVersionConfig({ ...appVersionConfig, latestVersionName: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
+
                   <div>
                     <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                      Maintenance Notice to Faculty & Students
+                      Direct APK Download URL / Release Link
+                    </label>
+                    <input
+                      type="url"
+                      className="input-field"
+                      placeholder="https://drive.google.com/... or https://github.com/.../releases"
+                      value={appVersionConfig.apkDownloadUrl}
+                      onChange={(e) => setAppVersionConfig({ ...appVersionConfig, apkDownloadUrl: e.target.value })}
+                    />
+                    <small style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                      Tapping "Update App" on the student's phone opens this link directly.
+                    </small>
+                  </div>
+
+                  <div>
+                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
+                      Release Notes / Update Message
                     </label>
                     <textarea
                       className="input-field"
                       rows="2"
-                      value={maintForm.message}
-                      onChange={(e) => setMaintForm(prev => ({ ...prev, message: e.target.value }))}
-                      placeholder="e.g. System is undergoing scheduled maintenance. Please check back later."
-                      required
+                      placeholder="Describe what changed in this version..."
+                      value={appVersionConfig.releaseNotes}
+                      onChange={(e) => setAppVersionConfig({ ...appVersionConfig, releaseNotes: e.target.value })}
                     />
                   </div>
-                  <div>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                      Estimated Completion Time / Message
-                    </label>
-                    <input
-                      type="text"
-                      className="input-field"
-                      value={maintForm.estimatedEndTime}
-                      onChange={(e) => setMaintForm(prev => ({ ...prev, estimatedEndTime: e.target.value }))}
-                      placeholder="e.g. Today at 2:00 PM IST or in 45 minutes"
-                    />
-                    <small style={{ color: 'var(--text-secondary)', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
-                      Shown to students on app launch & portal login attempts.
-                    </small>
-                  </div>
-                </div>
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.5rem' }}>
-                  {maintForm.enabled && (
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ background: 'rgba(16, 185, 129, 0.1)', color: '#10b981', border: '1px solid rgba(16, 185, 129, 0.3)' }}
-                      disabled={maintLoading}
-                      onClick={() => handleSaveMaintenanceSettings(null, false)}
-                    >
-                      Turn Off Maintenance
-                    </button>
-                  )}
-                  <button
-                    type="submit"
-                    className="btn btn-primary"
-                    disabled={maintLoading}
-                    style={{ background: maintForm.enabled ? '#f59e0b' : 'var(--primary)', borderColor: maintForm.enabled ? '#f59e0b' : 'var(--primary)' }}
-                  >
-                    {maintLoading ? 'Saving...' : maintForm.enabled ? '⚠️ Update Active Maintenance' : '💾 Save Maintenance Settings'}
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            {/* Department Management */}
-            <DepartmentManagement />
-
-            <div className="grid-cols-1-2" style={{ alignItems: 'flex-start', gap: '1.5rem' }}>
-              <div className="glass-card">
-                <h3 style={{ marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>
-                  ⚙️ Global Exam Policies
-                </h3>
-                <form onSubmit={handleSavePolicies} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                  <div>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                      Default Duration (Minutes)
-                    </label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '0.85rem 1rem', background: 'rgba(255,255,255,0.03)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
                     <input
-                      type="number"
-                      className="input-field"
-                      value={defaultDuration}
-                      onChange={(e) => setDefaultDuration(e.target.value)}
-                      min="5"
-                      max="180"
-                      required
+                      type="checkbox"
+                      id="forceUpdateToggle"
+                      style={{ width: '1.2rem', height: '1.2rem', cursor: 'pointer' }}
+                      checked={appVersionConfig.forceUpdate}
+                      onChange={(e) => setAppVersionConfig({ ...appVersionConfig, forceUpdate: e.target.checked })}
                     />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                      Violation Warning Threshold
+                    <label htmlFor="forceUpdateToggle" style={{ cursor: 'pointer', fontSize: '0.9rem', fontWeight: 600, color: appVersionConfig.forceUpdate ? '#ef4444' : 'var(--text-primary)' }}>
+                      {appVersionConfig.forceUpdate ? '⚠️ Force Update is ENABLED (Older apps cannot be used)' : 'Enable Force Update (Lock older apps until updated)'}
                     </label>
-                    <input
-                      type="number"
-                      className="input-field"
-                      value={warningThreshold}
-                      onChange={(e) => setWarningThreshold(e.target.value)}
-                      min="1"
-                      max="10"
-                      required
-                    />
                   </div>
-                  <button type="submit" className="btn btn-primary" style={{ width: 'fit-content', marginTop: '0.5rem' }} disabled={policyLoading}>
-                    {policyLoading ? 'Saving...' : 'Save Global Policies'}
+
+                  <button type="submit" className="btn btn-primary" style={{ width: 'fit-content', padding: '0.65rem 1.5rem', fontWeight: 600 }} disabled={appVersionLoading}>
+                    {appVersionLoading ? 'Saving...' : '💾 Save App Update Settings'}
                   </button>
                 </form>
               </div>
+            )}
 
-              <div className="glass-card" style={{ borderColor: 'rgba(239, 68, 68, 0.3)' }}>
-                <h3 style={{ color: '#ef4444', marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>
-                  ⚠️ Database Cleanup Actions
-                </h3>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: '1.5rem' }}>
-                  Perform administrative resets of exam attempts or papers for fresh semester runs.
-                </p>
+            {/* Sub-tab 4: Danger Zone & Database Maintenance */}
+            {adminSubTab === 'danger_zone' && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                <div style={{
+                  background: 'linear-gradient(135deg, rgba(239, 68, 68, 0.12), rgba(185, 28, 28, 0.04))',
+                  border: '1px solid rgba(239, 68, 68, 0.4)',
+                  borderRadius: '12px',
+                  padding: '1.25rem 1.5rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '1rem'
+                }}>
+                  <span style={{ fontSize: '2rem' }}>⚠️</span>
+                  <div>
+                    <strong style={{ color: '#ef4444', fontSize: '1rem' }}>Restricted Danger Zone (SuperAdmin Only)</strong>
+                    <p style={{ margin: '0.25rem 0 0 0', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                      The actions below perform destructive resets of live Firebase data for fresh semester cycles. Historical records in Supabase master archive are safe and untouched.
+                    </p>
+                  </div>
+                </div>
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  <button
-                    className="btn btn-danger"
-                    onClick={handleClearAllViolations}
-                    disabled={dbActionLoading}
-                    style={{ background: '#dc2626', borderColor: '#b91c1c' }}
-                  >
-                    {dbActionLoading ? '⏳ Purging Violations...' : '🗑️ Delete All Violations Only (Keep Attempts)'}
-                  </button>
-                  <button
-                    className="btn btn-danger"
-                    onClick={handleClearAllAttempts}
-                    disabled={dbActionLoading}
-                  >
-                    🗑️ Clear All Student Attempts & Violations
-                  </button>
-                  <button
-                    className="btn btn-danger"
-                    onClick={handleClearAllPapers}
-                    disabled={dbActionLoading}
-                  >
-                    🗑️ Delete All Question Papers & Sets
-                  </button>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.5rem' }}>
+                  {/* Card 1: Violations Purge */}
+                  <div className="glass-card" style={{ borderColor: 'rgba(239, 68, 68, 0.3)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '1.5rem' }}>
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+                        <h4 style={{ margin: 0, color: '#f87171' }}>🗑️ Purge Proctoring Violations</h4>
+                        <span className="badge badge-warning" style={{ fontSize: '0.7rem' }}>Safe Cleanup</span>
+                      </div>
+                      <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', lineHeight: '1.5' }}>
+                        Deletes live incident alerts and face/tab violations from Firestore to clear space. <strong>Student exam attempts, answers, and scorecards are preserved.</strong>
+                      </p>
+                    </div>
+                    <button
+                      className="btn btn-danger"
+                      onClick={handleClearAllViolations}
+                      disabled={dbActionLoading}
+                      style={{ background: '#dc2626', borderColor: '#b91c1c', marginTop: '1.25rem', width: '100%', padding: '0.65rem' }}
+                    >
+                      {dbActionLoading ? '⏳ Purging Violations...' : '🗑️ Purge Violations from Firebase'}
+                    </button>
+                  </div>
+
+                  {/* Card 2: Clear Attempts */}
+                  <div className="glass-card" style={{ borderColor: 'rgba(239, 68, 68, 0.3)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '1.5rem' }}>
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+                        <h4 style={{ margin: 0, color: '#ef4444' }}>🗑️ Reset All Student Attempts</h4>
+                        <span className="badge badge-danger" style={{ fontSize: '0.7rem' }}>Semester Reset</span>
+                      </div>
+                      <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', lineHeight: '1.5' }}>
+                        Clears all student attempt records and violations from Firebase for fresh semester runs. <strong>Question papers and registered users are preserved.</strong>
+                      </p>
+                    </div>
+                    <button
+                      className="btn btn-danger"
+                      onClick={handleClearAllAttempts}
+                      disabled={dbActionLoading}
+                      style={{ background: '#b91c1c', borderColor: '#991b1b', marginTop: '1.25rem', width: '100%', padding: '0.65rem' }}
+                    >
+                      {dbActionLoading ? '⏳ Resetting Attempts...' : '🗑️ Clear Student Attempts & Violations'}
+                    </button>
+                  </div>
+
+                  {/* Card 3: Clear Papers */}
+                  <div className="glass-card" style={{ borderColor: 'rgba(239, 68, 68, 0.3)', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '1.5rem' }}>
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+                        <h4 style={{ margin: 0, color: '#ef4444' }}>🗑️ Delete Question Papers &amp; Sets</h4>
+                        <span className="badge badge-danger" style={{ fontSize: '0.7rem' }}>High Impact</span>
+                      </div>
+                      <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', lineHeight: '1.5' }}>
+                        Permanently deletes all question paper sets and questions from live Firebase. Past exam archives in Supabase remain intact.
+                      </p>
+                    </div>
+                    <button
+                      className="btn btn-danger"
+                      onClick={handleClearAllPapers}
+                      disabled={dbActionLoading}
+                      style={{ background: '#7f1d1d', borderColor: '#5b1212', marginTop: '1.25rem', width: '100%', padding: '0.65rem' }}
+                    >
+                      {dbActionLoading ? '⏳ Deleting Papers...' : '🗑️ Delete All Papers & Questions'}
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-
-            {/* App Updates & Version Control */}
-            <div className="glass-card" style={{ marginTop: '1.5rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '0.5rem' }}>
-                <h3 style={{ margin: 0 }}>
-                  📱 App Version & Update Controls
-                </h3>
-                <span className={`badge ${appVersionConfig.forceUpdate ? 'badge-danger' : 'badge-success'}`}>
-                  {appVersionConfig.forceUpdate ? '🔒 Mandatory Force Update Active' : '🟢 Normal Mode (No Lockout)'}
-                </span>
-              </div>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem', marginBottom: '1.25rem' }}>
-                Control student APK updates. When <strong>Force Update</strong> is enabled, any student running an app version below the minimum required version code will be locked out with a mandatory update screen.
-              </p>
-
-              <form onSubmit={handleSaveAppVersion} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem' }}>
-                  <div>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                      Minimum Required Version Code
-                    </label>
-                    <input
-                      type="number"
-                      className="input-field"
-                      value={appVersionConfig.minRequiredVersionCode}
-                      onChange={(e) => setAppVersionConfig({ ...appVersionConfig, minRequiredVersionCode: parseInt(e.target.value) || 1 })}
-                      min="1"
-                      required
-                    />
-                    <small style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>
-                      Apps with Version Code below this will be blocked if Force Update is ON.
-                    </small>
-                  </div>
-
-                  <div>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                      Latest Released Version Code
-                    </label>
-                    <input
-                      type="number"
-                      className="input-field"
-                      value={appVersionConfig.latestVersionCode}
-                      onChange={(e) => setAppVersionConfig({ ...appVersionConfig, latestVersionCode: parseInt(e.target.value) || 1 })}
-                      min="1"
-                      required
-                    />
-                  </div>
-
-                  <div>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                      Latest Version Name (e.g., 2.0.1)
-                    </label>
-                    <input
-                      type="text"
-                      className="input-field"
-                      value={appVersionConfig.latestVersionName}
-                      onChange={(e) => setAppVersionConfig({ ...appVersionConfig, latestVersionName: e.target.value })}
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                    Direct APK Download URL / Release Link
-                  </label>
-                  <input
-                    type="url"
-                    className="input-field"
-                    placeholder="https://drive.google.com/... or https://github.com/.../releases"
-                    value={appVersionConfig.apkDownloadUrl}
-                    onChange={(e) => setAppVersionConfig({ ...appVersionConfig, apkDownloadUrl: e.target.value })}
-                  />
-                  <small style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>
-                    Tapping "Update App" on the student's phone opens this link directly.
-                  </small>
-                </div>
-
-                <div>
-                  <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.4rem', fontWeight: 500 }}>
-                    Release Notes / Update Message
-                  </label>
-                  <textarea
-                    className="input-field"
-                    rows="2"
-                    placeholder="Describe what changed in this version..."
-                    value={appVersionConfig.releaseNotes}
-                    onChange={(e) => setAppVersionConfig({ ...appVersionConfig, releaseNotes: e.target.value })}
-                  />
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '0.75rem 1rem', background: 'rgba(255,255,255,0.03)', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
-                  <input
-                    type="checkbox"
-                    id="forceUpdateToggle"
-                    style={{ width: '1.2rem', height: '1.2rem', cursor: 'pointer' }}
-                    checked={appVersionConfig.forceUpdate}
-                    onChange={(e) => setAppVersionConfig({ ...appVersionConfig, forceUpdate: e.target.checked })}
-                  />
-                  <label htmlFor="forceUpdateToggle" style={{ cursor: 'pointer', fontSize: '0.9rem', fontWeight: 600, color: appVersionConfig.forceUpdate ? '#ef4444' : 'var(--text-primary)' }}>
-                    {appVersionConfig.forceUpdate ? '⚠️ Force Update is ENABLED (Older apps cannot be used)' : 'Enable Force Update (Lock older apps until updated)'}
-                  </label>
-                </div>
-
-                <button type="submit" className="btn btn-primary" style={{ width: 'fit-content' }} disabled={appVersionLoading}>
-                  {appVersionLoading ? 'Saving...' : '💾 Save App Update Settings'}
-                </button>
-              </form>
-            </div>
+            )}
           </div>
         )}
       </main>

@@ -21,6 +21,18 @@ const requireTeacherOrAdmin = (req, res, next) => {
   next();
 };
 
+// ── Strict Security Guard: Supabase Archive is Strictly Read-Only for Teachers ─
+// Faculty / Teachers have ZERO deletion or write rights on Supabase.
+// Any attempt by a non-admin to execute DELETE, POST, PUT, or PATCH on archive routes is immediately rejected.
+router.use('/admin/archive', (req, res, next) => {
+  if (['DELETE', 'POST', 'PUT', 'PATCH'].includes(req.method) && !isAdmin(req.user)) {
+    return res.status(403).json({
+      error: 'Access Denied: Faculty accounts have strictly read-only permissions on Supabase archive. Deleting or modifying archived records is forbidden.'
+    });
+  }
+  next();
+});
+
 // ── In-Memory Fast Cache of Local Master Backup (Zero Downtime Fallback) ──────
 const candidateBackupDirs = [
   path.resolve(__dirname, '..', '..', '..', 'backups', 'backup_2026-10-29T05-07-34'),
@@ -80,11 +92,27 @@ function recordSupabaseAuthError(err) {
   }
 }
 
-// Preflight test Supabase connectivity on boot to activate circuit breaker upfront if credentials fail
+// Preflight test Supabase connectivity on boot and backfill missing exam_id on attempts
 if (pool && typeof pool.query === 'function') {
   pool.query('SELECT 1;')
-    .then(() => {
+    .then(async () => {
       console.log('✅ [Archive Engine] Supabase PostgreSQL cloud connected.');
+      // Auto-heal: backfill missing exam_id in archived_attempts by joining with archived_papers
+      try {
+        const backfillRes = await pool.query(`
+          UPDATE archived_attempts a
+          SET exam_id = p.exam_id
+          FROM archived_papers p
+          WHERE (a.exam_id IS NULL OR a.exam_id = '')
+            AND (a.paper_id = p.paper_id OR a.raw_data->>'paperId' = p.paper_id)
+            AND p.exam_id IS NOT NULL;
+        `);
+        if (backfillRes.rowCount > 0) {
+          console.log(`🔧 [Archive Engine] Backfilled exam_id for ${backfillRes.rowCount} historical attempts.`);
+        }
+      } catch (bfErr) {
+        console.warn('ExamId backfill notice:', bfErr.message);
+      }
     })
     .catch((err) => {
       recordSupabaseAuthError(err);
@@ -250,14 +278,16 @@ function getArchiveExamStats() {
     if (status === 'submitted' || (a.submittedAt && status !== 'terminated_reassigned')) {
       st.submittedStudents.add(sKey);
       let pct = Number(a.percentage);
-      if (isNaN(pct) || pct < 0) {
+      if (isNaN(pct) || pct < 0 || pct > 100) {
         const score = Number(a.score);
         const total = Number(a.totalMarks) > 0 ? Number(a.totalMarks) : Number(a.totalQuestions);
         if (!isNaN(score) && total > 0) {
-          pct = Math.round((score / total) * 100);
+          pct = Math.min(100, Math.max(0, Math.round((score / total) * 100)));
+        } else {
+          pct = 0;
         }
       }
-      if (!isNaN(pct) && pct >= 0) {
+      if (!isNaN(pct) && pct >= 0 && pct <= 100) {
         st.scoreSum += pct;
         st.scoreCount++;
         if (pct > st.maxScore) st.maxScore = pct;
@@ -392,15 +422,71 @@ router.get('/admin/archive/exams-and-papers', verifyToken, requireTeacherOrAdmin
 
   try {
     if (isSupabaseCoolingDown()) throw new Error('Circuit breaker active: Supabase cooling down');
-    const [exRes, pRes] = await Promise.all([
+    const [exRes, pRes, statsRes] = await Promise.all([
       pool.query('SELECT exam_id as id, title, subject, department, semester, created_by, created_by_email, created_at, raw_data FROM archived_exams ORDER BY created_at DESC NULLS LAST;'),
-      pool.query('SELECT paper_id as id, exam_id as "examId", title, subject, department, semester, duration_minutes as "durationMinutes", passing_percentage as "passingPercentage", raw_data FROM archived_papers;')
+      pool.query('SELECT paper_id as id, exam_id as "examId", title, subject, department, semester, duration_minutes as "durationMinutes", passing_percentage as "passingPercentage", raw_data FROM archived_papers;'),
+      pool.query(`
+        SELECT 
+          COALESCE(NULLIF(a.exam_id, ''), NULLIF(p.exam_id, ''), NULLIF(a.raw_data->>'examId', ''), NULLIF(a.raw_data->>'exam_id', '')) as exam_id,
+          COUNT(DISTINCT NULLIF(a.student_prn, 'N/A')) as total_participants,
+          COUNT(CASE WHEN a.status = 'submitted' OR a.status = 'submitted_reattempt' THEN 1 END) as submitted_count,
+          COUNT(CASE WHEN a.status = 'started' THEN 1 END) as in_progress_count,
+          COUNT(CASE WHEN a.status = 'malpractice_failed' OR a.status = 'blocked_pending_review' OR a.status = 'exited_on_violation' THEN 1 END) as malpractice_count,
+          ROUND(AVG(CASE WHEN a.percentage >= 0 AND a.percentage <= 100 THEN a.percentage END)) as avg_score,
+          MAX(CASE WHEN a.percentage >= 0 AND a.percentage <= 100 THEN a.percentage END) as max_score,
+          MIN(CASE WHEN a.percentage >= 0 AND a.percentage <= 100 THEN a.percentage END) as min_score
+        FROM archived_attempts a
+        LEFT JOIN archived_papers p ON (a.paper_id = p.paper_id OR a.raw_data->>'paperId' = p.paper_id)
+        WHERE COALESCE(NULLIF(a.exam_id, ''), NULLIF(p.exam_id, ''), NULLIF(a.raw_data->>'examId', ''), NULLIF(a.raw_data->>'exam_id', '')) IS NOT NULL
+        GROUP BY COALESCE(NULLIF(a.exam_id, ''), NULLIF(p.exam_id, ''), NULLIF(a.raw_data->>'examId', ''), NULLIF(a.raw_data->>'exam_id', ''));
+      `).catch(err => {
+        console.warn('[Archive Exams] Supabase attempt stats query warning:', err.message);
+        return { rows: [] };
+      })
     ]);
+
+    const supaStatsMap = new Map();
+    (statsRes.rows || []).forEach(r => {
+      if (r.exam_id) supaStatsMap.set(String(r.exam_id), r);
+    });
 
     const exams = exRes.rows.map(r => {
       const eId = String(r.id);
       const subjKey = ((r.subject || r.title || '') + '___' + (r.department || '')).toLowerCase().trim();
+      const supaSt = supaStatsMap.get(eId);
       const st = statsMap.get(eId) || (cachedExamBySubject ? statsMap.get(cachedExamBySubject.get(subjKey)) : null);
+
+      const totalParticipants = supaSt && parseInt(supaSt.total_participants) > 0
+        ? parseInt(supaSt.total_participants)
+        : (st ? st.students.size : 0);
+      const submittedCount = supaSt && parseInt(supaSt.submitted_count) > 0
+        ? parseInt(supaSt.submitted_count)
+        : (st ? (st.submittedStudents ? st.submittedStudents.size : st.submittedCount) : 0);
+      const inProgressCount = supaSt && parseInt(supaSt.in_progress_count) > 0
+        ? parseInt(supaSt.in_progress_count)
+        : (st ? (st.inProgressStudents ? st.inProgressStudents.size : st.inProgressCount) : 0);
+      const malpracticeCount = supaSt && parseInt(supaSt.malpractice_count) > 0
+        ? parseInt(supaSt.malpractice_count)
+        : (st ? (st.malpracticeStudents ? st.malpracticeStudents.size : st.malpracticeCount) : 0);
+      
+      let rawAvg = supaSt && supaSt.avg_score !== null
+        ? Math.round(Number(supaSt.avg_score))
+        : (st && st.scoreCount > 0 ? Math.round(st.scoreSum / st.scoreCount) : 0);
+      let avgScore = (!isNaN(rawAvg) && rawAvg >= 0 && rawAvg <= 100)
+        ? rawAvg
+        : (st && st.scoreCount > 0 && Math.round(st.scoreSum / st.scoreCount) <= 100 ? Math.round(st.scoreSum / st.scoreCount) : 0);
+      if (isNaN(avgScore) || avgScore < 0 || avgScore > 100) avgScore = 0;
+
+      let rawMax = supaSt && supaSt.max_score !== null
+        ? Math.round(Number(supaSt.max_score))
+        : (st && st.scoreCount > 0 ? Math.round(st.maxScore) : 0);
+      let maxScore = (!isNaN(rawMax) && rawMax >= 0 && rawMax <= 100) ? rawMax : 0;
+
+      let rawMin = supaSt && supaSt.min_score !== null
+        ? Math.round(Number(supaSt.min_score))
+        : (st && st.scoreCount > 0 && st.minScore <= 100 ? Math.round(st.minScore) : 0);
+      let minScore = (!isNaN(rawMin) && rawMin >= 0 && rawMin <= 100) ? rawMin : 0;
+
       return {
         ...(typeof r.raw_data === 'object' ? r.raw_data : {}),
         id: r.id,
@@ -412,13 +498,13 @@ router.get('/admin/archive/exams-and-papers', verifyToken, requireTeacherOrAdmin
         createdByEmail: r.created_by_email,
         createdAt: r.created_at,
         stats: {
-          totalParticipants: st ? st.students.size : 0,
-          submittedCount: st ? (st.submittedStudents ? st.submittedStudents.size : st.submittedCount) : 0,
-          inProgressCount: st ? (st.inProgressStudents ? st.inProgressStudents.size : st.inProgressCount) : 0,
-          malpracticeCount: st ? (st.malpracticeStudents ? st.malpracticeStudents.size : st.malpracticeCount) : 0,
-          avgScore: st && st.scoreCount > 0 ? Math.round(st.scoreSum / st.scoreCount) : 0,
-          maxScore: st && st.scoreCount > 0 ? Math.round(st.maxScore) : 0,
-          minScore: st && st.scoreCount > 0 && st.minScore <= 100 ? Math.round(st.minScore) : 0
+          totalParticipants,
+          submittedCount,
+          inProgressCount,
+          malpracticeCount,
+          avgScore,
+          maxScore,
+          minScore
         }
       };
     }).sort((a, b) => {
@@ -514,36 +600,62 @@ router.get('/admin/archive/exam-participants/:examId', verifyToken, requireTeach
               department, semester, score, total_marks as "totalMarks",
               percentage, status, warnings, elapsed_time as "elapsedTime",
               started_at as "startedAt", submitted_at as "submittedAt",
+              answers,
               raw_data
        FROM archived_attempts
        WHERE exam_id = $1 
           OR paper_id IN (SELECT paper_id FROM archived_papers WHERE exam_id = $1)
           OR raw_data->>'examId' = $1
+          OR raw_data->>'exam_id' = $1
        ORDER BY submitted_at DESC NULLS LAST, started_at DESC;`,
       [examId]
     );
 
-    let attempts = resAtt.rows.map(r => ({
-      ...(typeof r.raw_data === 'object' ? r.raw_data : {}),
-      id: r.id,
-      studentId: r.studentId,
-      prnNumber: r.prnNumber,
-      studentName: r.studentName,
-      studentEmail: r.studentEmail,
-      examId: r.examId,
-      examTitle: r.examTitle,
-      paperId: r.paperId,
-      paperTitle: r.paperTitle,
-      department: r.department,
-      semester: r.semester,
-      score: r.score,
-      totalMarks: r.totalMarks,
-      percentage: r.percentage,
-      status: r.status,
-      warnings: r.warnings,
-      elapsedTime: r.elapsedTime,
-      submittedAt: r.submittedAt
-    }));
+    let attempts = resAtt.rows.map(r => {
+      let parsedAnswers = {};
+      if (typeof r.answers === 'object' && r.answers !== null) {
+        parsedAnswers = r.answers;
+      } else if (typeof r.answers === 'string') {
+        try { parsedAnswers = JSON.parse(r.answers); } catch (_) {}
+      } else if (r.raw_data && typeof r.raw_data.answers === 'object') {
+        parsedAnswers = r.raw_data.answers;
+      }
+
+      const raw = (typeof r.raw_data === 'object' && r.raw_data !== null) ? r.raw_data : {};
+      const scoreVal = r.score !== null ? Number(r.score) : (raw.score !== undefined ? Number(raw.score) : 0);
+      const totalMarksVal = r.totalMarks !== null ? Number(r.totalMarks) : (raw.totalMarks !== undefined ? Number(raw.totalMarks) : 20);
+      
+      let pctVal = r.percentage !== null ? Number(r.percentage) : (raw.percentage !== undefined ? Number(raw.percentage) : null);
+      if (pctVal === null || isNaN(pctVal) || pctVal < 0 || pctVal > 100) {
+        pctVal = (!isNaN(scoreVal) && totalMarksVal > 0) ? Math.min(100, Math.max(0, Math.round((scoreVal / totalMarksVal) * 100))) : 0;
+      } else {
+        pctVal = Math.round(pctVal * 100) / 100;
+      }
+
+      return {
+        ...raw,
+        id: r.id || raw.id || raw._id,
+        studentId: r.studentId || raw.studentId || raw.uid,
+        prnNumber: r.prnNumber || raw.prnNumber || raw.prn || 'N/A',
+        studentName: r.studentName || raw.studentName || raw.name || 'Student',
+        studentEmail: r.studentEmail || raw.studentEmail || raw.email || '',
+        examId: r.examId || raw.examId || raw.exam_id || examId,
+        examTitle: r.examTitle || raw.examTitle || raw.exam_title || 'N/A',
+        paperId: r.paperId || raw.paperId || raw.paper_id || null,
+        paperTitle: r.paperTitle || raw.paperTitle || raw.paper_title || 'Set A',
+        department: r.department || raw.department || 'N/A',
+        semester: r.semester || raw.semester || 'N/A',
+        score: scoreVal,
+        totalMarks: totalMarksVal,
+        percentage: pctVal,
+        status: r.status || raw.status || 'submitted',
+        warnings: Number(r.warnings !== null && r.warnings !== undefined ? r.warnings : (raw.warnings || 0)),
+        elapsedTime: Number(r.elapsedTime !== null && r.elapsedTime !== undefined ? r.elapsedTime : (raw.elapsedTime || 0)),
+        startedAt: r.startedAt || raw.startedAt,
+        submittedAt: r.submittedAt || raw.submittedAt,
+        answers: parsedAnswers
+      };
+    });
 
     // If SQL query returned 0 rows, check local master cache for complete matching
     if (attempts.length === 0) {
@@ -675,6 +787,215 @@ router.get('/admin/archive/attempts', verifyToken, requireTeacherOrAdmin, async 
   }
 });
 
+// ── Helper: Resolve Paper Questions with Complete Fallback Chain ─────────
+async function resolvePaperQuestions(paperId, options = {}) {
+  let questions = [];
+  const pIdStr = paperId ? String(paperId).trim() : '';
+  const examId = options.examId ? String(options.examId).trim() : '';
+  const paperTitle = options.paperTitle ? String(options.paperTitle).trim() : '';
+  const questionIds = Array.isArray(options.questionIds) ? options.questionIds.filter(Boolean).map(String) : [];
+
+  const mapQuestions = (rows) => {
+    return rows.map(r => {
+      const raw = (typeof r.raw_data === 'object' && r.raw_data !== null) ? r.raw_data : {};
+      let options = r.options || raw.options || [];
+      if (typeof options === 'string') {
+        try { options = JSON.parse(options); } catch (_) { options = []; }
+      }
+      return {
+        ...raw,
+        id: r.question_id || r.id || raw.id,
+        paperId: r.paper_id || r.paperId || raw.paperId || pIdStr,
+        questionText: r.question_text || r.questionText || raw.questionText || '',
+        questionImageUrl: r.question_image_url || r.questionImageUrl || raw.questionImageUrl || '',
+        options,
+        correctOptionIndex: r.correct_option_index !== undefined ? r.correct_option_index : (r.correct_option !== undefined ? r.correct_option : raw.correctOptionIndex),
+        marks: Number(r.marks || raw.marks || 1),
+        order: Number(r.order !== undefined ? r.order : (raw.order !== undefined ? raw.order : 0)),
+        department: r.department || raw.department || ''
+      };
+    }).sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+  };
+
+  // 1. Try Supabase PostgreSQL archived_questions
+  try {
+    if (!isSupabaseCoolingDown()) {
+      if (pIdStr) {
+        const qRes = await pool.query(
+          `SELECT * FROM archived_questions 
+           WHERE paper_id = $1 
+              OR raw_data->>'paperId' = $1 
+              OR raw_data->>'paper_id' = $1;`,
+          [pIdStr]
+        );
+        if (qRes && qRes.rows.length > 0) {
+          questions = mapQuestions(qRes.rows);
+        }
+      }
+
+      // 1b. If empty and examId exists, resolve paper_id from archived_papers
+      if (questions.length === 0 && examId) {
+        const pRes = await pool.query(
+          `SELECT paper_id FROM archived_papers 
+           WHERE exam_id = $1 
+             AND (title = $2 OR title ILIKE $3 OR $2 = '')
+           LIMIT 1;`,
+          [examId, paperTitle, `%${paperTitle}%`]
+        );
+        if (pRes && pRes.rows.length > 0 && pRes.rows[0].paper_id) {
+          const resolvedPId = pRes.rows[0].paper_id;
+          const qRes = await pool.query(
+            `SELECT * FROM archived_questions 
+             WHERE paper_id = $1 
+                OR raw_data->>'paperId' = $1 
+                OR raw_data->>'paper_id' = $1;`,
+            [resolvedPId]
+          );
+          if (qRes && qRes.rows.length > 0) {
+            questions = mapQuestions(qRes.rows);
+          }
+        }
+      }
+
+      // 1c. If still empty and questionIds provided, query directly by question IDs
+      if (questions.length === 0 && questionIds.length > 0) {
+        const qRes = await pool.query(
+          `SELECT * FROM archived_questions 
+           WHERE question_id = ANY($1) 
+              OR id = ANY($1)
+              OR raw_data->>'id' = ANY($1);`,
+          [questionIds]
+        );
+        if (qRes && qRes.rows.length > 0) {
+          questions = mapQuestions(qRes.rows);
+        }
+      }
+    }
+  } catch (err) {
+    recordSupabaseAuthError(err);
+    console.warn(`[Archive Paper Questions ${paperId}] Supabase query notice:`, err.message);
+  }
+
+  // 2. Fallback to Local Master Backup
+  if (questions.length === 0) {
+    try {
+      const allQuestions = getLocalBackup('questions.json');
+      if (pIdStr) {
+        questions = allQuestions
+          .filter(q => String(q.paperId || q.paper_id) === pIdStr)
+          .map(q => ({
+            ...q,
+            id: q._id || q.id,
+            paperId: q.paperId || q.paper_id,
+            options: Array.isArray(q.options) ? q.options : [],
+            correctOptionIndex: q.correctOptionIndex !== undefined ? q.correctOptionIndex : q.correct_option_index,
+            marks: Number(q.marks || 1),
+            order: Number(q.order !== undefined ? q.order : 0)
+          }))
+          .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+      }
+
+      if (questions.length === 0 && questionIds.length > 0) {
+        const qIdSet = new Set(questionIds.map(String));
+        questions = allQuestions
+          .filter(q => qIdSet.has(String(q._id || q.id)))
+          .map(q => ({
+            ...q,
+            id: q._id || q.id,
+            paperId: q.paperId || q.paper_id,
+            options: Array.isArray(q.options) ? q.options : [],
+            correctOptionIndex: q.correctOptionIndex !== undefined ? q.correctOptionIndex : q.correct_option_index,
+            marks: Number(q.marks || 1),
+            order: Number(q.order !== undefined ? q.order : 0)
+          }))
+          .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+      }
+    } catch (_) {}
+  }
+
+  // 3. Fallback to live Firestore questions collection
+  if (questions.length === 0) {
+    try {
+      const { db } = require('../firebase');
+      if (db) {
+        if (pIdStr) {
+          const qSnap = await db.collection('questions').where('paperId', '==', pIdStr).get();
+          if (!qSnap.empty) {
+            qSnap.forEach(d => {
+              const data = d.data();
+              questions.push({
+                id: d.id,
+                paperId: pIdStr,
+                ...data,
+                options: Array.isArray(data.options) ? data.options : [],
+                marks: Number(data.marks || 1),
+                order: Number(data.order !== undefined ? data.order : 0)
+              });
+            });
+            questions.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+          }
+        }
+
+        // If not found by paperId, and examId was provided, look up paper by examId & title
+        if (questions.length === 0 && examId) {
+          const pSnap = await db.collection('papers').where('examId', '==', examId).get();
+          if (!pSnap.empty) {
+            let matchedPaperId = null;
+            pSnap.forEach(d => {
+              const pData = d.data();
+              if (paperTitle && (pData.title === paperTitle || pData.title?.includes(paperTitle))) {
+                matchedPaperId = d.id;
+              }
+            });
+            if (!matchedPaperId && pSnap.docs.length > 0) {
+              matchedPaperId = pSnap.docs[0].id;
+            }
+            if (matchedPaperId) {
+              const qSnap = await db.collection('questions').where('paperId', '==', matchedPaperId).get();
+              if (!qSnap.empty) {
+                qSnap.forEach(d => {
+                  const data = d.data();
+                  questions.push({
+                    id: d.id,
+                    paperId: matchedPaperId,
+                    ...data,
+                    options: Array.isArray(data.options) ? data.options : [],
+                    marks: Number(data.marks || 1),
+                    order: Number(data.order !== undefined ? data.order : 0)
+                  });
+                });
+                questions.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+              }
+            }
+          }
+        }
+
+        // If still not found and questionIds exist, fetch individual docs
+        if (questions.length === 0 && questionIds.length > 0) {
+          const docPromises = questionIds.slice(0, 50).map(qid => db.collection('questions').doc(String(qid)).get());
+          const docSnaps = await Promise.all(docPromises);
+          docSnaps.forEach(snap => {
+            if (snap.exists) {
+              const data = snap.data();
+              questions.push({
+                id: snap.id,
+                paperId: data.paperId || pIdStr,
+                ...data,
+                options: Array.isArray(data.options) ? data.options : [],
+                marks: Number(data.marks || 1),
+                order: Number(data.order !== undefined ? data.order : 0)
+              });
+            }
+          });
+          questions.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+        }
+      }
+    } catch (_) {}
+  }
+
+  return questions;
+}
+
 // ── 6. View Full Attempt Details & Answers with Questions ────────────────────
 router.get('/admin/archive/attempt/:id', verifyToken, requireTeacherOrAdmin, async (req, res) => {
   const { id } = req.params;
@@ -686,16 +1007,34 @@ router.get('/admin/archive/attempt/:id', verifyToken, requireTeacherOrAdmin, asy
     }
 
     const attempt = attRes.rows[0];
-    let questions = [];
-    if (attempt.paper_id) {
-      const qRes = await pool.query('SELECT * FROM archived_questions WHERE paper_id = $1;', [attempt.paper_id]);
-      questions = qRes.rows;
+    let rawData = {};
+    if (typeof attempt.raw_data === 'object' && attempt.raw_data !== null) rawData = attempt.raw_data;
+    else if (typeof attempt.raw_data === 'string') {
+      try { rawData = JSON.parse(attempt.raw_data); } catch (_) {}
     }
+
+    let parsedAnswers = {};
+    if (typeof attempt.answers === 'object' && attempt.answers !== null) parsedAnswers = attempt.answers;
+    else if (typeof attempt.answers === 'string') {
+      try { parsedAnswers = JSON.parse(attempt.answers); } catch (_) {}
+    } else if (rawData.answers) {
+      parsedAnswers = typeof rawData.answers === 'string' ? JSON.parse(rawData.answers) : rawData.answers;
+    }
+
+    const paperId = attempt.paper_id || rawData.paperId || rawData.paper_id;
+    const examId = attempt.exam_id || rawData.examId || rawData.exam_id;
+    const paperTitle = attempt.paper_title || rawData.paperTitle || rawData.paper_title;
+    const questionIds = Object.keys(parsedAnswers);
+
+    const questions = await resolvePaperQuestions(paperId, { examId, paperTitle, questionIds });
 
     const vRes = await pool.query('SELECT * FROM archived_violations WHERE attempt_id = $1 ORDER BY timestamp ASC;', [id]);
 
     return res.json({
-      attempt,
+      attempt: {
+        ...attempt,
+        answers: parsedAnswers
+      },
       questions,
       violations: vRes.rows,
       source: 'supabase_live'
@@ -709,9 +1048,18 @@ router.get('/admin/archive/attempt/:id', verifyToken, requireTeacherOrAdmin, asy
     const att = allAttempts.find(a => String(a._id || a.id || a.attemptId || a.attempt_id) === String(id));
     if (!att) return res.status(404).json({ error: 'Attempt not found in archive.' });
 
-    const allQuestions = getLocalBackup('questions.json');
-    const paperId = att.paperId || att.paper_id || att.raw_data?.paperId;
-    const questions = allQuestions.filter(q => String(q.paperId || q.paper_id) === String(paperId));
+    let rawData = (typeof att.raw_data === 'object' && att.raw_data !== null) ? att.raw_data : {};
+    let parsedAnswers = att.answers || rawData.answers || {};
+    if (typeof parsedAnswers === 'string') {
+      try { parsedAnswers = JSON.parse(parsedAnswers); } catch (_) {}
+    }
+
+    const paperId = att.paperId || att.paper_id || rawData.paperId || rawData.paper_id;
+    const examId = att.examId || att.exam_id || rawData.examId || rawData.exam_id;
+    const paperTitle = att.paperTitle || att.paper_title || rawData.paperTitle || rawData.paper_title;
+    const questionIds = Object.keys(parsedAnswers);
+
+    const questions = await resolvePaperQuestions(paperId, { examId, paperTitle, questionIds });
 
     const allViolations = getLocalBackup('violations.json');
     const violations = allViolations.filter(v => String(v.attemptId || v.attempt_id) === String(id));
@@ -732,6 +1080,7 @@ router.get('/admin/archive/attempt/:id', verifyToken, requireTeacherOrAdmin, asy
         percentage: att.percentage,
         status: att.status,
         warnings: att.warnings,
+        answers: parsedAnswers,
         raw_data: att
       },
       questions,
@@ -739,6 +1088,18 @@ router.get('/admin/archive/attempt/:id', verifyToken, requireTeacherOrAdmin, asy
       source: 'master_archive_cache'
     });
   }
+});
+
+// ── 6b. Paper Questions (for viewing and downloading archived papers) ─────────
+router.get('/admin/archive/paper-questions/:paperId', verifyToken, requireTeacherOrAdmin, async (req, res) => {
+  const { paperId } = req.params;
+  const { examId, paperTitle, questionIds } = req.query;
+  let parsedQIds = [];
+  if (questionIds) {
+    try { parsedQIds = JSON.parse(questionIds); } catch (_) { parsedQIds = String(questionIds).split(','); }
+  }
+  const questions = await resolvePaperQuestions(paperId, { examId, paperTitle, questionIds: parsedQIds });
+  return res.json({ questions, source: questions.length > 0 ? 'resolved' : 'empty' });
 });
 
 // ── 7. Export Filtered CSV ───────────────────────────────────────────────────
@@ -873,6 +1234,155 @@ router.get('/admin/archive/export-csv', verifyToken, requireTeacherOrAdmin, asyn
       console.error('Archive CSV export complete failure:', fallbackErr);
       res.status(500).json({ error: 'Failed to export CSV: ' + fallbackErr.message });
     }
+  }
+});
+
+// ── 8. On-Demand Non-Destructive Mirror Sync (Firestore -> Supabase) ──────────
+// STRICTLY SUPERADMIN ONLY: Faculty / Teachers cannot write or mirror to Supabase
+router.post('/admin/archive/sync-now', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { db } = require('../firebase');
+    if (!db) throw new Error('Firestore is not connected.');
+    if (isSupabaseCoolingDown()) throw new Error('Circuit breaker active: Supabase cooling down');
+
+    console.log(`🔄 [Archive Mirror] Manual sync triggered by ${req.user?.email || 'admin'}...`);
+
+    // 1. Fetch current live attempts from Firestore
+    const attemptsSnap = await db.collection('exam_attempts').get();
+    if (attemptsSnap.empty) {
+      return res.json({ success: true, message: 'No live attempts found in Firestore to sync.', count: 0 });
+    }
+
+    // 2. Fetch papers and exams for accurate linkage
+    const paperMap = new Map();
+    const examMap = new Map();
+    try {
+      const [pSnap, eSnap] = await Promise.all([
+        db.collection('papers').get(),
+        db.collection('exams').get()
+      ]);
+      pSnap.forEach(d => paperMap.set(d.id, d.data()));
+      eSnap.forEach(d => examMap.set(d.id, d.data()));
+    } catch (_) {}
+
+    const client = await pool.connect();
+    let syncedAttempts = 0;
+
+    try {
+      const rawAttempts = [];
+      attemptsSnap.forEach(doc => {
+        rawAttempts.push({ id: doc.id, ...doc.data() });
+      });
+
+      const CHUNK_SIZE = 50;
+      for (let i = 0; i < rawAttempts.length; i += CHUNK_SIZE) {
+        const chunk = rawAttempts.slice(i, i + CHUNK_SIZE);
+        const rows = chunk.map(att => {
+          let percent = null;
+          if (typeof att.score === 'number' && typeof att.totalMarks === 'number' && att.totalMarks > 0) {
+            percent = parseFloat(((att.score / att.totalMarks) * 100).toFixed(2));
+          } else if (typeof att.percentage === 'number') {
+            percent = att.percentage;
+          }
+          const sDate = att.startedAt ? new Date(att.startedAt) : null;
+          const subDate = att.submittedAt ? new Date(att.submittedAt) : null;
+
+          const pDoc = att.paperId ? paperMap.get(String(att.paperId)) : null;
+          const resolvedExamId = att.examId || pDoc?.examId || null;
+          const eDoc = resolvedExamId ? examMap.get(String(resolvedExamId)) : null;
+          const resolvedExamTitle = (att.examTitle && att.examTitle !== 'N/A')
+            ? att.examTitle
+            : (eDoc?.name || eDoc?.title || pDoc?.subject || 'N/A');
+          const resolvedPaperTitle = (att.paperTitle && att.paperTitle !== 'N/A')
+            ? att.paperTitle
+            : (pDoc?.title || 'N/A');
+
+          return {
+            attempt_id: att.id,
+            student_id: att.studentId || null,
+            student_prn: att.prnNumber || att.prn || 'N/A',
+            student_name: att.studentName || 'Student',
+            student_email: att.studentEmail || '',
+            department: att.department || pDoc?.department || 'N/A',
+            semester: att.semester || pDoc?.semester || 'N/A',
+            exam_id: resolvedExamId,
+            exam_title: resolvedExamTitle,
+            paper_id: att.paperId || null,
+            paper_title: resolvedPaperTitle,
+            score: typeof att.score === 'number' ? att.score : null,
+            total_marks: typeof att.totalMarks === 'number' ? att.totalMarks : null,
+            percentage: percent,
+            status: att.status || 'unknown',
+            warnings: parseInt(att.warnings) || 0,
+            answers: JSON.stringify(att.answers || {}),
+            elapsed_time: parseInt(att.elapsedTime) || 0,
+            started_at: isNaN(sDate?.getTime()) ? null : sDate,
+            submitted_at: isNaN(subDate?.getTime()) ? null : subDate,
+            raw_data: JSON.stringify(att)
+          };
+        });
+
+        const placeholders = [];
+        const values = [];
+        let pIdx = 1;
+
+        for (const r of rows) {
+          placeholders.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3}, $${pIdx+4}, $${pIdx+5}, $${pIdx+6}, $${pIdx+7}, $${pIdx+8}, $${pIdx+9}, $${pIdx+10}, $${pIdx+11}, $${pIdx+12}, $${pIdx+13}, $${pIdx+14}, $${pIdx+15}, $${pIdx+16}, $${pIdx+17}, $${pIdx+18}, $${pIdx+19}, $${pIdx+20})`);
+          values.push(
+            r.attempt_id, r.student_id, r.student_prn, r.student_name, r.student_email,
+            r.department, r.semester, r.exam_id, r.exam_title, r.paper_id, r.paper_title,
+            r.score, r.total_marks, r.percentage, r.status, r.warnings, r.answers, r.elapsed_time,
+            r.started_at, r.submitted_at, r.raw_data
+          );
+          pIdx += 21;
+        }
+
+        const sql = `
+          INSERT INTO archived_attempts (
+            attempt_id, student_id, student_prn, student_name, student_email,
+            department, semester, exam_id, exam_title, paper_id, paper_title,
+            score, total_marks, percentage, status, warnings, answers, elapsed_time,
+            started_at, submitted_at, raw_data
+          ) VALUES ${placeholders.join(', ')}
+          ON CONFLICT (attempt_id) DO UPDATE SET
+            status = EXCLUDED.status,
+            score = EXCLUDED.score,
+            total_marks = EXCLUDED.total_marks,
+            percentage = EXCLUDED.percentage,
+            submitted_at = EXCLUDED.submitted_at,
+            elapsed_time = EXCLUDED.elapsed_time,
+            warnings = EXCLUDED.warnings,
+            exam_id = COALESCE(EXCLUDED.exam_id, archived_attempts.exam_id),
+            raw_data = EXCLUDED.raw_data;
+        `;
+
+        await client.query(sql, values);
+        syncedAttempts += rows.length;
+      }
+
+      // Auto-heal missing exam_ids in archived_attempts
+      await client.query(`
+        UPDATE archived_attempts a
+        SET exam_id = p.exam_id
+        FROM archived_papers p
+        WHERE (a.exam_id IS NULL OR a.exam_id = '')
+          AND (a.paper_id = p.paper_id OR a.raw_data->>'paperId' = p.paper_id)
+          AND p.exam_id IS NOT NULL;
+      `);
+
+    } finally {
+      client.release();
+    }
+
+    console.log(`✅ [Archive Mirror] Successfully mirrored ${syncedAttempts} attempts into Supabase PostgreSQL.`);
+    return res.json({
+      success: true,
+      syncedAttempts,
+      message: `Mirrored ${syncedAttempts} live exam attempts into Supabase archive.`
+    });
+  } catch (err) {
+    console.error('Archive sync-now error:', err);
+    res.status(500).json({ error: 'Failed to mirror live attempts: ' + err.message });
   }
 });
 
