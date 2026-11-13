@@ -1061,13 +1061,13 @@ router.post('/database/prune-empty-exams', verifyToken, async (req, res) => {
 });
 
 // Export Civil & Civil & Env. Engg. Results segregated by Teacher - FACULTY OR ADMIN
-const { exportCivilResults } = require('../exportCivilResults');
 router.get('/export-civil-results', verifyToken, async (req, res) => {
   if (!isTeacherOrAdmin(req.user)) {
     return res.status(403).json({ error: 'Forbidden: Faculty or Admin access required.' });
   }
 
   try {
+    const { exportCivilResults } = require('../exportCivilResults');
     const result = await exportCivilResults();
     res.json(result);
   } catch (error) {

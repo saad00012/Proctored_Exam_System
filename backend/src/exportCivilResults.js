@@ -1,13 +1,22 @@
 const fs = require('fs');
 const path = require('path');
 
-// Safe require for ExcelJS from dashboard node_modules
-const excelJsPath = path.resolve(__dirname, '../../dashboard/node_modules/exceljs');
-const ExcelJS = require(excelJsPath);
+// Safe require for ExcelJS (checks backend node_modules first, then dashboard fallback)
+let ExcelJS = null;
+try {
+  ExcelJS = require('exceljs');
+} catch (_) {
+  try {
+    const excelJsPath = path.resolve(__dirname, '../../dashboard/node_modules/exceljs');
+    ExcelJS = require(excelJsPath);
+  } catch (e2) {
+    ExcelJS = null;
+  }
+}
 
 // Resolved paths
 const backupDir = path.resolve(__dirname, '../../backups/backup_2026-10-29T05-07-34');
-const desktopDir = 'C:\\Users\\Admin\\Desktop\\Civil_Exam_Results';
+const desktopDir = process.env.EXPORT_DIR || path.resolve(process.cwd(), 'Civil_Exam_Results');
 
 function cleanFilename(str) {
   if (!str) return 'Untitled';
@@ -241,6 +250,14 @@ async function buildExamWorksheet(wb, sheetName, examInfo, attemptsList) {
  * Main export function
  */
 async function exportCivilResults() {
+  if (!ExcelJS) {
+    throw new Error('ExcelJS module is not available in this environment. Please ensure exceljs is installed.');
+  }
+  if (!fs.existsSync(desktopDir)) {
+    try {
+      fs.mkdirSync(desktopDir, { recursive: true });
+    } catch (_) {}
+  }
   console.log('================================================================');
   console.log('🏗️ EXPORTING CIVIL & CIVIL & ENV. ENGG. EXAM RESULTS BY TEACHER');
   console.log('================================================================');
