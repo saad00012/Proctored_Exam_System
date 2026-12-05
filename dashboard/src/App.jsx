@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { signOut } from 'firebase/auth';
-import { doc, setDoc, collection, getDocs, writeBatch } from 'firebase/firestore';
-import { auth, db } from './firebase';
+import { auth } from './firebase';
 import { useApp } from './context/AppContext';
 import { useRealtimeMetrics } from './hooks/useRealtimeMetrics';
 import Login from './components/Login';
@@ -188,28 +187,19 @@ function App() {
         updatedAt: new Date().toISOString()
       };
 
-      // 1. Direct update to Firestore (instant)
-      if (db) {
-        await setDoc(doc(db, 'settings', 'system_maintenance'), payload, { merge: true });
-      }
-
-      // 2. Notify Backend API with short timeout so it never hangs
-      try {
-        const token = await getAuthToken();
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 4000);
-        await fetch(`${API_BASE_URL}/admin/maintenance`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`
-          },
-          body: JSON.stringify(payload),
-          signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-      } catch (apiErr) {
-        console.warn('Backend notify took longer or was aborted (Firestore already saved):', apiErr.message);
+      // Save via VPS Backend API
+      const token = await getAuthToken();
+      const res = await fetch(`${API_BASE_URL}/admin/maintenance`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        const errD = await res.json().catch(() => ({}));
+        throw new Error(errD.error || 'Failed to save maintenance settings');
       }
 
       setMaintForm(payload);
@@ -280,45 +270,18 @@ function App() {
 
     setDbActionLoading(true);
     try {
-      if (!db) throw new Error("Firestore is not connected");
-      const snap = await getDocs(collection(db, 'violations'));
-      const total = snap.size;
-      if (total === 0) {
-        alert("✅ The 'violations' collection in Firebase is already completely empty.");
-        setDbActionLoading(false);
-        return;
-      }
-
-      let batch = writeBatch(db);
-      let count = 0;
-      for (const d of snap.docs) {
-        batch.delete(d.ref);
-        count++;
-        if (count % 450 === 0) {
-          await batch.commit();
-          batch = writeBatch(db);
+      const token = await getAuthToken();
+      const response = await fetch(`${API_BASE_URL}/admin/database/clear-violations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
         }
-      }
-      await batch.commit();
-
-      alert(`✅ Success: Deleted all ${count} violation records from Firebase Firestore!`);
+      });
+      const data = await parseApiResponse(response);
+      alert(`✅ Database Cleaned:\n${data.message || 'All violation records have been removed.'}`);
     } catch (err) {
-      console.error("Error clearing violations:", err);
-      // Fallback: Attempt via backend API endpoint if client direct write is blocked
-      try {
-        const token = await getAuthToken();
-        const response = await fetch(`${API_BASE_URL}/admin/database/clear-violations`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`
-          }
-        });
-        const data = await parseApiResponse(response);
-        alert(`✅ Database Cleaned:\n${data.message || 'All violation records have been removed.'}`);
-      } catch (innerErr) {
-        alert("❌ Failed to clear violations: " + (err.message || innerErr.message));
-      }
+      alert("❌ Failed to clear violations: " + err.message);
     } finally {
       setDbActionLoading(false);
     }

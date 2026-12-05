@@ -1,12 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, addDoc, deleteDoc, doc, query, where } from 'firebase/firestore';
-import { db } from '../firebase';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import API_BASE_URL from '../config';
-import { trackDocumentReads } from '../utils/telemetry';
 
 function QuestionBank({ onImportQuestion }) {
-  const { user, role, departments = [] } = useApp();
+  const { user, role, departments = [], getAuthToken } = useApp();
   const isSuperAdmin = role === 'superadmin' || role === 'admin';
 
   const [questions, setQuestions] = useState([]);
@@ -28,23 +25,24 @@ function QuestionBank({ onImportQuestion }) {
   const [department, setDepartment] = useState(user?.department || departments[0] || '');
   const [subject, setSubject] = useState('');
 
-  useEffect(() => {
-    const q = collection(db, 'question_bank');
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const readCount = snapshot.docChanges().length > 0 ? snapshot.docChanges().length : snapshot.size;
-      if (readCount > 0) {
-        trackDocumentReads(readCount, 'questionbank');
-      }
-      const list = [];
-      snapshot.forEach((doc) => {
-        list.push({ id: doc.id, ...doc.data() });
+  const loadQuestions = useCallback(async () => {
+    try {
+      const token = await getAuthToken();
+      const res = await fetch(`${API_BASE_URL}/api/question-bank`, {
+        headers: { Authorization: `Bearer ${token}` }
       });
-      // sort by createdAt desc
-      list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-      setQuestions(list);
-    });
-    return () => unsubscribe();
-  }, []);
+      if (res.ok) {
+        const data = await res.json();
+        setQuestions(data.items || []);
+      }
+    } catch (e) {
+      console.error('Error loading question bank:', e);
+    }
+  }, [getAuthToken]);
+
+  useEffect(() => {
+    loadQuestions();
+  }, [loadQuestions]);
 
   const handleAddQuestion = async (e) => {
     e.preventDefault();
@@ -54,24 +52,33 @@ function QuestionBank({ onImportQuestion }) {
     }
     setLoading(true);
     try {
-      await addDoc(collection(db, 'question_bank'), {
-        questionText,
-        options,
-        correctOptionIndex: correctOption,
-        marks: Number(marks) > 0 ? Number(marks) : 1,
-        subject,
-        department,
-        tags: [],
-        createdById: user?.uid || '',
-        createdByEmail: user?.email || '',
-        createdBy: user?.name || '',
-        createdAt: new Date().toISOString(),
+      const token = await getAuthToken();
+      const res = await fetch(`${API_BASE_URL}/api/question-bank`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          questionText,
+          options,
+          correctOptionIndex: correctOption,
+          marks: Number(marks) > 0 ? Number(marks) : 1,
+          subject,
+          department,
+          tags: [],
+          createdById: user?.uid || '',
+          createdByEmail: user?.email || '',
+          createdBy: user?.name || ''
+        })
       });
+      if (!res.ok) throw new Error('Failed to save question');
       setQuestionText('');
       setMarks('1');
       setOptions([{ text: '' }, { text: '' }, { text: '' }, { text: '' }]);
       setCorrectOption(0);
       setSubject('');
+      await loadQuestions();
       alert('✅ Question added to bank!');
     } catch (err) {
       alert('Failed to add question: ' + err.message);
@@ -87,7 +94,13 @@ function QuestionBank({ onImportQuestion }) {
     }
     if (!window.confirm('Delete this question from the bank?')) return;
     try {
-      await deleteDoc(doc(db, 'question_bank', qId));
+      const token = await getAuthToken();
+      const res = await fetch(`${API_BASE_URL}/api/question-bank/${qId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) throw new Error('Failed to delete');
+      setQuestions(prev => prev.filter(q => q.id !== qId));
     } catch (e) {
       alert('Error deleting: ' + e.message);
     }

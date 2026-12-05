@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { doc, getDoc, updateDoc } from 'firebase/firestore';
-import { db, auth } from '../firebase';
+import { auth } from '../firebase';
 import API_BASE_URL from '../config';
 import { useApp } from '../context/AppContext';
 import { parseApiResponse } from '../utils/api';
@@ -55,19 +54,22 @@ function TeacherSettings({ user }) {
     return user?.token || '';
   };
 
-  // Fetch teacher profile data
+  // Fetch teacher profile data via VPS API
   useEffect(() => {
     const fetchProfile = async () => {
-      if (!user?.uid || !db) {
+      if (!user?.uid) {
         setProfileLoading(false);
         return;
       }
 
       try {
-        const userDocRef = doc(db, 'users', user.uid);
-        const userDocSnap = await getDoc(userDocRef);
-        if (userDocSnap.exists()) {
-          const data = userDocSnap.data();
+        const token = await getAuthToken();
+        const meRes = await fetch(`${API_BASE_URL}/api/me`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          const data = meData.user || {};
           setName(data.name || user.name || '');
           setEmail(data.email || user.email || '');
           const primaryDept = data.department || 'AI & DS Engineering';
@@ -78,7 +80,7 @@ function TeacherSettings({ user }) {
           setTeacherDepts(depts);
           setPhone(data.phoneNumber || '');
           setCreatedAt(data.createdAt ? new Date(data.createdAt).toLocaleDateString() : 'Active Member');
-          
+
           if (data.preferences) {
             setDefaultDuration(data.preferences.defaultDuration || '45');
             setDefaultSemester(data.preferences.defaultSemester || 'Semester 7');

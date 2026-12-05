@@ -1,12 +1,11 @@
 import React, { useState, useMemo } from 'react';
-import { collection, query, where, getDocs, deleteDoc, doc, updateDoc } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth } from '../firebase';
 import API_BASE_URL from '../config';
 import { parseApiResponse } from '../utils/api';
 import { useApp } from '../context/AppContext';
 
 function LiveMonitor({ user, defaultDuration = 45 }) {
-  const { attempts = [], papers = [], exams = [], questions = [], students = [], teachers = [] } = useApp() || {};
+  const { attempts = [], papers = [], exams = [], questions = [], students = [], teachers = [], loadHistoricalAttempts } = useApp() || {};
 
   // Map users (students & teachers) for display without querying Firestore twice
   const usersMap = useMemo(() => {
@@ -42,22 +41,19 @@ function LiveMonitor({ user, defaultDuration = 45 }) {
     if (!attempt) return;
     setLoading(true);
     try {
-      if (db && attempt.id) {
-        await updateDoc(doc(db, 'exam_attempts', attempt.id), {
-          status: 'started',
-          warnings: 0,
-          lastUnblockedAt: new Date().toISOString()
-        });
-      }
-      if (db && attempt.studentId) {
-        await updateDoc(doc(db, 'users', attempt.studentId), {
-          unusualActivity: false,
-          securityLocked: false,
-          isBlocked: false,
-          loginAttempts: 0
-        }).catch(() => {});
-      }
+      let token = (user && user.token) || '';
+      if (auth && auth.currentUser) token = await auth.currentUser.getIdToken();
+      const res = await fetch(`${API_BASE_URL}/teacher/resume-attempt`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ attemptId: attempt.id, studentId: attempt.studentId })
+      });
+      await parseApiResponse(res);
       setReviewingAttempt(null);
+      if (loadHistoricalAttempts) loadHistoricalAttempts();
       alert(`✅ ${attempt.studentName || 'Student'} has been unlocked on their current exam! They can now continue answering.`);
     } catch (err) {
       alert('Failed to resume exam: ' + err.message);
@@ -97,32 +93,10 @@ function LiveMonitor({ user, defaultDuration = 45 }) {
       }
 
       const data = await parseApiResponse(res);
+      if (loadHistoricalAttempts) loadHistoricalAttempts();
       alert(`✅ ${studentName} unblocked successfully!\n\n• Login: ${data.loginEmail || student.email || 'Preserved'}\n• Session unblocked: Ready to continue exam.\n• Warnings reset to 0.`);
     } catch (err) {
-      console.warn('API unblock fallback to direct database reset:', err);
-      try {
-        if (db) {
-          await updateDoc(doc(db, 'users', studentUid), {
-            unusualActivity: false,
-            securityLocked: false,
-            isBlocked: false,
-            loginAttempts: 0
-          });
-          const att = student.latestAttempt;
-          if (att && att.id) {
-            await updateDoc(doc(db, 'exam_attempts', att.id), {
-              status: 'started',
-              warnings: 0,
-              lastUnblockedAt: new Date().toISOString()
-            });
-          }
-          alert(`✅ ${studentName} unblocked via direct database reset.`);
-        } else {
-          throw err;
-        }
-      } catch (innerErr) {
-        alert('Failed to unblock student: ' + (err.message || innerErr.message));
-      }
+      alert('Failed to unblock student: ' + err.message);
     } finally {
       setLoading(false);
     }
@@ -231,11 +205,17 @@ function LiveMonitor({ user, defaultDuration = 45 }) {
     if (!window.confirm(confirmMsg)) return;
 
     try {
-      await updateDoc(doc(db, 'exam_attempts', attempt.id), {
-        deviceAdminBypass: newStatus,
-        deviceAdminBypassedAt: newStatus ? new Date().toISOString() : null,
-        deviceAdminBypassedBy: user?.name || user?.email || 'Teacher'
+      let token = (user && user.token) || '';
+      if (auth && auth.currentUser) token = await auth.currentUser.getIdToken();
+      const res = await fetch(`${API_BASE_URL}/teacher/device-admin-bypass`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ attemptId: attempt.id, bypass: newStatus })
       });
+      await parseApiResponse(res);
       alert(`✅ Device Admin requirement ${newStatus ? 'bypassed' : 're-enforced'} for ${attempt.studentName}.`);
     } catch (err) {
       alert('Failed to update Device Admin exemption: ' + err.message);
@@ -250,45 +230,18 @@ function LiveMonitor({ user, defaultDuration = 45 }) {
     setLoading(true);
 
     try {
-      // 1. Directly clear attempts and violations from Firestore
-      if (db) {
-        const attemptsQuery = query(
-          collection(db, 'exam_attempts'),
-          where('studentId', '==', studentId),
-          where('paperId', '==', paperId)
-        );
-        const attemptsSnap = await getDocs(attemptsQuery);
-        await Promise.all(attemptsSnap.docs.map(d => deleteDoc(d.ref)));
-
-        const violationsQuery = query(
-          collection(db, 'violations'),
-          where('studentId', '==', studentId),
-          where('paperId', '==', paperId)
-        );
-        const violationsSnap = await getDocs(violationsQuery);
-        await Promise.all(violationsSnap.docs.map(d => deleteDoc(d.ref)));
-      }
-
-      // 2. Best-effort background API call to backend for audit logging
-      try {
-        let token = (user && user.token) || '';
-        if (auth && auth.currentUser) {
-          token = await auth.currentUser.getIdToken();
-        }
-        if (token && API_BASE_URL) {
-          fetch(`${API_BASE_URL}/teacher/clear-student-attempts`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": `Bearer ${token}`
-            },
-            body: JSON.stringify({ studentId, paperId })
-          }).catch(e => console.warn('Background clear log audit notify error:', e));
-        }
-      } catch (e) {
-        console.warn('Background notify failed:', e);
-      }
-
+      let token = (user && user.token) || '';
+      if (auth && auth.currentUser) token = await auth.currentUser.getIdToken();
+      const res = await fetch(`${API_BASE_URL}/teacher/clear-student-attempts`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({ studentId, paperId })
+      });
+      await parseApiResponse(res);
+      if (loadHistoricalAttempts) loadHistoricalAttempts();
       alert("Student logs and attempts cleared successfully! The student can now restart the exam.");
     } catch (err) {
       console.error("Failed to clear student logs:", err);

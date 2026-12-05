@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword, updateProfile, signOut } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth } from '../firebase';
 import API_BASE_URL from '../config';
 import { useApp } from '../context/AppContext';
 
@@ -32,18 +31,21 @@ function Login({ onLoginSuccess }) {
         const userCredential = await signInWithEmailAndPassword(auth, email, password);
         const user = userCredential.user;
         
-        // Prevent student accounts from entering teacher dashboard
-        if (db) {
-          const userDocSnap = await getDoc(doc(db, 'users', user.uid));
-          if (userDocSnap.exists() && userDocSnap.data().role === 'student') {
+        const token = await user.getIdToken();
+
+        // Prevent student accounts from entering teacher dashboard via VPS API
+        const meRes = await fetch(`${API_BASE_URL}/api/me`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          if (meData.user?.role === 'student') {
             await signOut(auth);
             setError('Access Denied: Student accounts cannot access the Teacher Dashboard. Please use the mobile app.');
             setLoading(false);
             return;
           }
         }
-
-        const token = await user.getIdToken();
         
         console.log("✅ Logged in successfully with Firebase Auth.");
         onLoginSuccess({
@@ -70,9 +72,10 @@ function Login({ onLoginSuccess }) {
       setLoading(true);
 
       try {
-        // 1. Verify email domain matches allowed domains in Firestore
-        const domainDoc = await getDoc(doc(db, 'allowed_domains', domain));
-        if (!domainDoc.exists() || !domainDoc.data().isActive) {
+        // 1. Verify email domain matches allowed domains via VPS API
+        const domRes = await fetch(`${API_BASE_URL}/api/check-domain?domain=${encodeURIComponent(domain)}`);
+        const domData = await domRes.json().catch(() => ({ allowed: false }));
+        if (!domData.allowed) {
           setError(`Registration blocked: @${domain} is not a whitelisted college domain.`);
           setLoading(false);
           return;

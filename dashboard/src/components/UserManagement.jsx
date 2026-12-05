@@ -1,10 +1,8 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { collection, onSnapshot, query, where, getDocs } from 'firebase/firestore';
-import { db, auth } from '../firebase';
+import { auth } from '../firebase';
 import API_BASE_URL from '../config';
 import { useApp } from '../context/AppContext';
 import { parseApiResponse } from '../utils/api';
-import { trackDocumentReads } from '../utils/telemetry';
 
 
 // ── Compact ⋮ action menu for table rows ────────────────────────────────────

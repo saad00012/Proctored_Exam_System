@@ -13,6 +13,32 @@ const { verifyToken, isAdmin, isTeacherOrAdmin } = require('../middleware/auth')
 const { getOrSetCache, invalidateCache, publishLiveEvent, liveEventBus } = require('../redis');
 const { admin } = require('../firebase');
 
+// 0. Authenticated current user profile (replaces client-side Firestore users/{uid} lookup)
+router.get('/api/me', verifyToken, async (req, res) => {
+  try {
+    const uRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [req.user.uid]);
+    if (uRes.rows.length > 0) {
+      return res.json({ user: mapUserRow(uRes.rows[0]) });
+    }
+    return res.json({ user: req.user });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 0.1 Public domain whitelist check (for Login / Registration)
+router.get('/api/check-domain', async (req, res) => {
+  const domain = String(req.query.domain || '').trim().toLowerCase();
+  if (!domain) return res.json({ allowed: false });
+  try {
+    const dRes = await pool.query('SELECT is_active FROM public.allowed_domains WHERE LOWER(domain) = $1 LIMIT 1', [domain]);
+    const allowed = dRes.rows.length > 0 && dRes.rows[0].is_active !== false;
+    res.json({ allowed, domain });
+  } catch (err) {
+    res.status(500).json({ allowed: false, error: err.message });
+  }
+});
+
 // 1. Single-call Dashboard Bootstrap (replaces multiple Firestore getDocs/onSnapshot on login)
 router.get('/api/bootstrap', verifyToken, async (req, res) => {
   if (!isTeacherOrAdmin(req.user)) {
@@ -219,6 +245,52 @@ router.post('/api/exams', verifyToken, async (req, res) => {
   }
 });
 
+router.patch('/api/exams/:id', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.params.id;
+    const u = req.body || {};
+    await pool.query(
+      `UPDATE public.exams SET
+         name = COALESCE($2, name),
+         title = COALESCE($3, title),
+         subject = COALESCE($4, subject),
+         department = COALESCE($5, department),
+         departments = COALESCE($6, departments),
+         semester = COALESCE($7, semester),
+         status = COALESCE($8, status),
+         duration_minutes = COALESCE($9, duration_minutes),
+         passing_percentage = COALESCE($10, passing_percentage),
+         is_visible = COALESCE($11, is_visible),
+         is_started = COALESCE($12, is_started),
+         is_hidden = COALESCE($13, is_hidden),
+         schedule_start = COALESCE($14, schedule_start),
+         schedule_end = COALESCE($15, schedule_end),
+         exam_otp = COALESCE($16, exam_otp),
+         raw_data = COALESCE(raw_data, '{}'::jsonb) || $17::jsonb,
+         updated_at = NOW()
+       WHERE id = $1`,
+      [
+        id,
+        u.name ?? null, u.title ?? null, u.subject ?? null, u.department ?? null,
+        u.departments ? JSON.stringify(u.departments) : null,
+        u.semester ?? null, u.status ?? null,
+        u.durationMinutes !== undefined ? parseInt(u.durationMinutes, 10) : null,
+        u.passingPercentage !== undefined ? Number(u.passingPercentage) : null,
+        u.isVisible !== undefined ? Boolean(u.isVisible) : null,
+        u.isStarted !== undefined ? Boolean(u.isStarted) : null,
+        u.isHidden !== undefined ? Boolean(u.isHidden) : null,
+        u.scheduleStart ?? null, u.scheduleEnd ?? null, u.examOtp ?? null,
+        JSON.stringify(u)
+      ]
+    );
+    await invalidateCache(`exam_meta:${id}`);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.delete('/api/exams/:id', verifyToken, async (req, res) => {
   if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
   try {
@@ -282,6 +354,58 @@ router.post('/api/papers', verifyToken, async (req, res) => {
   }
 });
 
+router.patch('/api/papers/:id', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.params.id;
+    const u = req.body || {};
+    await pool.query(
+      `UPDATE public.papers SET
+         exam_id = COALESCE($2, exam_id),
+         title = COALESCE($3, title),
+         set_name = COALESCE($4, set_name),
+         subject = COALESCE($5, subject),
+         department = COALESCE($6, department),
+         departments = COALESCE($7, departments),
+         semester = COALESCE($8, semester),
+         status = COALESCE($9, status),
+         duration_minutes = COALESCE($10, duration_minutes),
+         passing_percentage = COALESCE($11, passing_percentage),
+         total_questions = COALESCE($12, total_questions),
+         question_count = COALESCE($13, question_count),
+         is_visible = COALESCE($14, is_visible),
+         is_started = COALESCE($15, is_started),
+         is_hidden = COALESCE($16, is_hidden),
+         schedule_start = COALESCE($17, schedule_start),
+         schedule_end = COALESCE($18, schedule_end),
+         exam_otp = COALESCE($19, exam_otp),
+         raw_data = COALESCE(raw_data, '{}'::jsonb) || $20::jsonb,
+         updated_at = NOW()
+       WHERE id = $1`,
+      [
+        id,
+        u.examId ?? null, u.title ?? null, u.setName ?? null, u.subject ?? null, u.department ?? null,
+        u.departments ? JSON.stringify(u.departments) : null,
+        u.semester ?? null, u.status ?? null,
+        u.durationMinutes !== undefined ? parseInt(u.durationMinutes, 10) : null,
+        u.passingPercentage !== undefined ? Number(u.passingPercentage) : null,
+        u.totalQuestions !== undefined ? parseInt(u.totalQuestions, 10) : null,
+        u.questionCount !== undefined ? parseInt(u.questionCount, 10) : null,
+        u.isVisible !== undefined ? Boolean(u.isVisible) : null,
+        u.isStarted !== undefined ? Boolean(u.isStarted) : null,
+        u.isHidden !== undefined ? Boolean(u.isHidden) : null,
+        u.scheduleStart ?? null, u.scheduleEnd ?? null, u.examOtp ?? null,
+        JSON.stringify(u)
+      ]
+    );
+    await invalidateCache('published_papers');
+    await invalidateCache(`paper_meta:${id}`);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.delete('/api/papers/:id', verifyToken, async (req, res) => {
   if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
   try {
@@ -333,6 +457,44 @@ router.post('/api/questions', verifyToken, async (req, res) => {
     );
     if (q.paperId) await invalidateCache(`paper_questions:${q.paperId}`);
     res.json({ success: true, question: q });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.patch('/api/questions/:id', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.params.id;
+    const u = req.body || {};
+    const qRes = await pool.query(
+      `UPDATE public.questions SET
+         question_text = COALESCE($2, question_text),
+         question_image_url = COALESCE($3, question_image_url),
+         options = COALESCE($4, options),
+         correct_option_index = COALESCE($5, correct_option_index),
+         marks = COALESCE($6, marks),
+         subject = COALESCE($7, subject),
+         order_index = COALESCE($8, order_index),
+         raw_data = COALESCE(raw_data, '{}'::jsonb) || $9::jsonb
+       WHERE id = $1
+       RETURNING paper_id`,
+      [
+        id,
+        u.questionText ?? null,
+        u.questionImageUrl ?? null,
+        u.options ? JSON.stringify(u.options) : null,
+        u.correctOptionIndex !== undefined ? parseInt(u.correctOptionIndex, 10) : null,
+        u.marks !== undefined ? Number(u.marks) : null,
+        u.subject ?? null,
+        u.order !== undefined ? parseInt(u.order, 10) : null,
+        JSON.stringify(u)
+      ]
+    );
+    if (qRes.rows.length > 0 && qRes.rows[0].paper_id) {
+      await invalidateCache(`paper_questions:${qRes.rows[0].paper_id}`);
+    }
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

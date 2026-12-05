@@ -1,9 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { collection, doc, getDoc, setDoc, onSnapshot, query, where, getDocs } from 'firebase/firestore';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { db, auth } from '../firebase';
+import { auth } from '../firebase';
 import API_BASE_URL from '../config';
-import { trackDocumentReads, setTelemetryUser, setTelemetryAuthToken } from '../utils/telemetry';
+import { setTelemetryUser, setTelemetryAuthToken } from '../utils/telemetry';
 
 const AppContext = createContext(null);
 
@@ -22,7 +21,7 @@ const DEFAULT_DEPARTMENTS = [
 
 export function AppProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [role, setRole] = useState('teacher'); // 'superadmin' or 'teacher'
+  const [role, setRole] = useState('teacher');
   const [authLoading, setAuthLoading] = useState(true);
 
   // Shared Data
@@ -34,7 +33,7 @@ export function AppProvider({ children }) {
   const [departments, setDepartments] = useState(DEFAULT_DEPARTMENTS);
   const [questions, setQuestions] = useState([]);
   const [allowedDomains, setAllowedDomains] = useState(['dnyanshree.edu.in']);
-  
+
   // Policies & Settings
   const [defaultDuration, setDefaultDuration] = useState(45);
   const [warningThreshold, setWarningThreshold] = useState(3);
@@ -48,26 +47,24 @@ export function AppProvider({ children }) {
     updatedBy: 'Admin'
   });
 
-  // Inactivity & Sleep / Auto-Pause Mode state (to avoid runaway read charges)
+  // Live Sync & Auto-Pause state
   const [isLiveSyncActive, setIsLiveSyncActive] = useState(true);
   const [isIdlePaused, setIsIdlePaused] = useState(false);
-  const [pauseReason, setPauseReason] = useState(null); // 'idle' | 'background' | 'manual'
+  const [pauseReason, setPauseReason] = useState(null);
 
   // Exam History load state
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   const [hasHistoryLoaded, setHasHistoryLoaded] = useState(false);
 
-  // On-Demand Users load state (Lazy loading 950+ student accounts to avoid heavy startup reads)
+  // On-Demand Users load state
   const [isUsersLoading, setIsUsersLoading] = useState(false);
   const [hasUsersLoaded, setHasUsersLoaded] = useState(false);
 
-  // ── Unified Data Source Toggle (Firebase Live vs Supabase Cold Archive) ──────
+  // Unified Data Source Toggle (Live PostgreSQL vs Archive)
   const [activeDataSource, setActiveDataSourceState] = useState(() => {
     return localStorage.getItem('preferred_data_source') || 'firebase';
   });
 
-
-  // Helper to fetch fresh ID token
   const getAuthToken = useCallback(async (forceRefresh = false) => {
     try {
       if (auth && auth.currentUser) {
@@ -81,18 +78,16 @@ export function AppProvider({ children }) {
 
   const [supabaseOverview, setSupabaseOverview] = useState({
     activeExams: 0,
-    submittedExams: 7247,
-    malpractices: 990,
-    totalExams: 171,
-    totalPapers: 629,
-    totalQuestions: 6168,
-    totalStudents: 850
+    submittedExams: 0,
+    malpractices: 0,
+    totalExams: 0,
+    totalPapers: 0,
+    totalQuestions: 0,
+    totalStudents: 0
   });
   const [supabaseExams, setSupabaseExams] = useState([]);
   const [supabasePapers, setSupabasePapers] = useState([]);
 
-  // Unified state setters that update both live and cold archive representations in memory
-  // so that creating, updating time, deleting, or starting exams immediately updates the UI with 0 extra reads
   const setUnifiedPapers = useCallback((updater) => {
     setPapers(prev => typeof updater === 'function' ? updater(prev) : updater);
     setSupabasePapers(prev => typeof updater === 'function' ? updater(prev) : updater);
@@ -102,6 +97,7 @@ export function AppProvider({ children }) {
     setExams(prev => typeof updater === 'function' ? updater(prev) : updater);
     setSupabaseExams(prev => typeof updater === 'function' ? updater(prev) : updater);
   }, []);
+
   const [archiveParticipantsCache, setArchiveParticipantsCache] = useState({});
   const [isSupabaseLoading, setIsSupabaseLoading] = useState(false);
   const [hasSupabaseLoaded, setHasSupabaseLoaded] = useState(false);
@@ -158,25 +154,34 @@ export function AppProvider({ children }) {
     }
   }, [activeDataSource, user, loadSupabaseArchiveData]);
 
-  // Dynamic Department Actions
+  // Dynamic Department Actions via VPS API
+  const saveDepartmentsRemote = useCallback(async (updatedList) => {
+    const token = await getAuthToken();
+    const res = await fetch(`${API_BASE_URL}/api/settings/departments`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ list: updatedList })
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || 'Failed to update departments');
+    }
+  }, [getAuthToken]);
+
   const addDepartment = useCallback(async (deptName) => {
     const trimmed = (deptName || '').trim();
     if (!trimmed) throw new Error('Department name cannot be empty.');
     if (departments.some(d => d.toLowerCase() === trimmed.toLowerCase())) {
       throw new Error(`Department "${trimmed}" already exists.`);
     }
-
     const updatedList = [...departments, trimmed];
-    if (db) {
-      await setDoc(doc(db, 'settings', 'departments'), {
-        list: updatedList,
-        updatedAt: new Date().toISOString(),
-        updatedBy: user?.email || 'admin'
-      }, { merge: true });
-    }
+    await saveDepartmentsRemote(updatedList);
     setDepartments(updatedList);
     return updatedList;
-  }, [departments, user]);
+  }, [departments, saveDepartmentsRemote]);
 
   const updateDepartment = useCallback(async (oldName, newName) => {
     const trimmedNew = (newName || '').trim();
@@ -184,99 +189,23 @@ export function AppProvider({ children }) {
     if (oldName.toLowerCase() !== trimmedNew.toLowerCase() && departments.some(d => d.toLowerCase() === trimmedNew.toLowerCase())) {
       throw new Error(`Department "${trimmedNew}" already exists.`);
     }
-
     const updatedList = departments.map(d => d === oldName ? trimmedNew : d);
-    if (db) {
-      await setDoc(doc(db, 'settings', 'departments'), {
-        list: updatedList,
-        updatedAt: new Date().toISOString(),
-        updatedBy: user?.email || 'admin'
-      }, { merge: true });
-    }
+    await saveDepartmentsRemote(updatedList);
     setDepartments(updatedList);
     return updatedList;
-  }, [departments, user]);
+  }, [departments, saveDepartmentsRemote]);
 
   const deleteDepartment = useCallback(async (deptName) => {
     if (departments.length <= 1) {
       throw new Error('At least one department must remain configured.');
     }
     const updatedList = departments.filter(d => d !== deptName);
-    if (db) {
-      await setDoc(doc(db, 'settings', 'departments'), {
-        list: updatedList,
-        updatedAt: new Date().toISOString(),
-        updatedBy: user?.email || 'admin'
-      }, { merge: true });
-    }
+    await saveDepartmentsRemote(updatedList);
     setDepartments(updatedList);
     return updatedList;
-  }, [departments, user]);
+  }, [departments, saveDepartmentsRemote]);
 
-  // Firestore sync for settings/departments
-  useEffect(() => {
-    if (!db) return;
-    const deptDocRef = doc(db, 'settings', 'departments');
-    const unsubDept = onSnapshot(deptDocRef, (snap) => {
-      if (snap.exists()) {
-        const data = snap.data();
-        if (Array.isArray(data.list) && data.list.length > 0) {
-          const missingDefaults = DEFAULT_DEPARTMENTS.filter(
-            d => !data.list.some(existing => existing.trim().toLowerCase() === d.trim().toLowerCase())
-          );
-          if (missingDefaults.length > 0) {
-            const mergedList = [...data.list, ...missingDefaults];
-            setDepartments(mergedList);
-            setDoc(deptDocRef, {
-              list: mergedList,
-              updatedAt: new Date().toISOString(),
-              updatedBy: 'system-auto-merge'
-            }, { merge: true }).catch(err => console.warn('Auto-merge departments error:', err));
-          } else {
-            setDepartments(data.list);
-          }
-        }
-      } else {
-        // Initialize with default list if not yet present in database
-        setDoc(deptDocRef, {
-          list: DEFAULT_DEPARTMENTS,
-          updatedAt: new Date().toISOString()
-        }, { merge: true }).catch(err => console.warn('Init departments error:', err));
-      }
-    }, (err) => console.error('Error syncing departments in AppContext:', err));
-
-    return () => unsubDept();
-  }, []);
-
-  // Firestore sync for settings/system_maintenance
-  useEffect(() => {
-    if (!db) return;
-    const maintDocRef = doc(db, 'settings', 'system_maintenance');
-    const unsubMaint = onSnapshot(maintDocRef, (snap) => {
-      if (snap.exists()) {
-        const d = snap.data();
-        setMaintenanceConfig({
-          enabled: Boolean(d.enabled),
-          message: d.message || 'System upgrade in progress. Regular services will resume shortly.',
-          estimatedEndTime: d.estimatedEndTime || '',
-          updatedAt: d.updatedAt || null,
-          updatedBy: d.updatedBy || 'Admin'
-        });
-      } else {
-        setMaintenanceConfig({
-          enabled: false,
-          message: 'System upgrade in progress. Regular services will resume shortly.',
-          estimatedEndTime: '',
-          updatedAt: null,
-          updatedBy: 'Admin'
-        });
-      }
-    }, (err) => console.warn('Maintenance sync notice:', err.message));
-
-    return () => unsubMaint();
-  }, []);
-
-  // Auth Observer
+  // Auth Observer (uses Firebase Auth + VPS /api/me, zero Firestore reads)
   useEffect(() => {
     if (!auth) {
       setAuthLoading(false);
@@ -292,56 +221,37 @@ export function AppProvider({ children }) {
         let userDepts = ['Computer Science & Engineering'];
 
         try {
-          if (db) {
-            const userDocRef = doc(db, 'users', firebaseUser.uid);
-            const userDocSnap = await getDoc(userDocRef);
-            if (userDocSnap.exists()) {
-              const data = userDocSnap.data();
-              userRole = data.role || 'teacher';
-              userName = data.name || userName;
-              userDept = data.department || userDept;
-              if (Array.isArray(data.departments) && data.departments.length > 0) {
-                userDepts = data.departments;
-              } else if (data.department) {
-                userDepts = [data.department];
-              }
-              if (userRole === 'student') {
-                await signOut(auth);
-                setUser(null);
-                alert('Access Denied: Student accounts cannot access the Teacher/Admin Dashboard.');
-                setAuthLoading(false);
-                return;
-              }
-            } else {
-              const isAdminEmail = firebaseUser.email?.toLowerCase().startsWith('admin');
-              const autoRole = isAdminEmail ? 'superadmin' : 'teacher';
-              const autoDept = isAdminEmail ? 'Administration' : 'Computer Science & Engineering';
-
-              await setDoc(userDocRef, {
-                uid: firebaseUser.uid,
-                email: firebaseUser.email,
-                name: userName,
-                role: autoRole,
-                department: autoDept,
-                departments: [autoDept],
-                semester: 'N/A',
-                prnNumber: 'N/A',
-                createdAt: new Date().toISOString()
-              }, { merge: true });
-              userRole = autoRole;
-              userDept = autoDept;
-              userDepts = [autoDept];
+          const meRes = await fetch(`${API_BASE_URL}/api/me`, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (meRes.ok) {
+            const meData = await meRes.json();
+            const profile = meData.user || {};
+            userRole = profile.role || 'teacher';
+            userName = profile.name || userName;
+            userDept = profile.department || userDept;
+            if (Array.isArray(profile.departments) && profile.departments.length > 0) {
+              userDepts = profile.departments;
+            } else if (profile.department) {
+              userDepts = [profile.department];
+            }
+            if (userRole === 'student') {
+              await signOut(auth);
+              setUser(null);
+              alert('Access Denied: Student accounts cannot access the Teacher/Admin Dashboard.');
+              setAuthLoading(false);
+              return;
             }
           }
         } catch (e) {
-          console.warn('Could not sync Firestore profile on auth change:', e);
+          console.warn('Could not fetch /api/me on auth change:', e);
         }
 
         const emailLower = (firebaseUser.email || '').toLowerCase();
-        const isSuperAdmin = userRole === 'superadmin' || 
-                             userRole === 'admin' || 
-                             emailLower.startsWith('admin') || 
-                             emailLower.includes('admin') || 
+        const isSuperAdmin = userRole === 'superadmin' ||
+                             userRole === 'admin' ||
+                             emailLower.startsWith('admin') ||
+                             emailLower.includes('admin') ||
                              emailLower === 'yash.chiplunkar@dnyanshree.edu.in';
         const finalRole = isSuperAdmin ? 'superadmin' : 'teacher';
         setRole(finalRole);
@@ -357,7 +267,7 @@ export function AppProvider({ children }) {
         };
         setUser(activeUserObj);
         setTelemetryUser(activeUserObj, finalRole);
-        setTelemetryAuthToken(token); // Inject auth token so telemetry events can be authenticated
+        setTelemetryAuthToken(token);
       } else {
         setUser(null);
       }
@@ -367,9 +277,7 @@ export function AppProvider({ children }) {
     return () => unsubscribe();
   }, []);
 
-  // ─────────────────────────────────────────────────────────────────────────────
-  // INACTIVITY & TAB VISIBILITY DETECTOR (Auto-Pauses Live Sync to Save Quota)
-  // ─────────────────────────────────────────────────────────────────────────────
+  // Inactivity & Tab Visibility Detector
   const resumeLiveSync = useCallback(() => {
     setIsIdlePaused(false);
     setPauseReason(null);
@@ -391,15 +299,13 @@ export function AppProvider({ children }) {
 
   useEffect(() => {
     if (!user) return;
-
     let idleTimer = null;
     let bgTimer = null;
-    const IDLE_TIMEOUT_MS = 1 * 60 * 1000; // 1 minute no user interaction
-    const BG_GRACE_PERIOD_MS = 1 * 60 * 1000; // 1 minute grace period for background tab
+    const IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+    const BG_GRACE_PERIOD_MS = 1 * 60 * 1000;
 
     const resetIdleTimer = () => {
       if (idleTimer) clearTimeout(idleTimer);
-      // Auto-wake if paused due to idle and user returns to typing/mouse
       if (isIdlePaused && pauseReason === 'idle') {
         setIsIdlePaused(false);
         setPauseReason(null);
@@ -409,24 +315,18 @@ export function AppProvider({ children }) {
         setIsIdlePaused(true);
         setPauseReason('idle');
         setIsLiveSyncActive(false);
-        console.log('⏸️ [Proctor Console] Auto-paused live sync due to 1m inactivity to save Firestore reads.');
       }, IDLE_TIMEOUT_MS);
     };
 
     const handleVisibilityChange = () => {
       if (document.hidden) {
-        // Tab minimized or in background — 1 min grace period:
-        // If teacher returns within 1 minute, listener was NEVER dropped (0 reconnect penalty!)
-        // If teacher is away > 1 min, disconnect completely to save reads.
         if (bgTimer) clearTimeout(bgTimer);
         bgTimer = setTimeout(() => {
           setIsIdlePaused(true);
           setPauseReason('background');
           setIsLiveSyncActive(false);
-          console.log('⏸️ [Proctor Console] Auto-paused live sync: Tab hidden in background for >1 min.');
         }, BG_GRACE_PERIOD_MS);
       } else {
-        // Tab restored to foreground
         if (bgTimer) {
           clearTimeout(bgTimer);
           bgTimer = null;
@@ -435,7 +335,6 @@ export function AppProvider({ children }) {
           setIsIdlePaused(false);
           setPauseReason(null);
           setIsLiveSyncActive(true);
-          console.log('▶️ [Proctor Console] Resumed live sync on tab return.');
         }
         resetIdleTimer();
       }
@@ -444,7 +343,6 @@ export function AppProvider({ children }) {
     const activityEvents = ['mousemove', 'keydown', 'mousedown', 'touchstart', 'scroll'];
     activityEvents.forEach(evt => window.addEventListener(evt, resetIdleTimer, { passive: true }));
     document.addEventListener('visibilitychange', handleVisibilityChange);
-
     resetIdleTimer();
 
     return () => {
@@ -455,128 +353,110 @@ export function AppProvider({ children }) {
     };
   }, [user, isIdlePaused, pauseReason]);
 
-  // ─────────────────────────────────────────────────────────────────────────────
-  // SOLUTION C: ONE-TIME STATIC DATA LOADERS & ON-DEMAND LAZY LOADERS
-  // Heavy collections (950+ users, 6,100+ questions, past attempts) are strictly
-  // loaded ON-DEMAND when their specific tab is opened, with in-memory caching.
-  // ─────────────────────────────────────────────────────────────────────────────
+  // Bootstrap loader (single API call replaces all startup Firestore queries)
+  const loadBootstrap = useCallback(async () => {
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await fetch(`${API_BASE_URL}/api/bootstrap`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.exams)) setExams(data.exams);
+      if (Array.isArray(data.papers)) setPapers(data.papers);
+      if (Array.isArray(data.departments) && data.departments.length > 0) {
+        const missingDefaults = DEFAULT_DEPARTMENTS.filter(
+          d => !data.departments.some(existing => existing.trim().toLowerCase() === d.trim().toLowerCase())
+        );
+        setDepartments([...data.departments, ...missingDefaults]);
+      }
+      if (data.maintenance) setMaintenanceConfig(data.maintenance);
+      if (data.policies) {
+        setDefaultDuration(data.policies.defaultDuration || 45);
+        setWarningThreshold(data.policies.warningThreshold || 3);
+      }
+      if (Array.isArray(data.allowedDomains) && data.allowedDomains.length > 0) {
+        setAllowedDomains(data.allowedDomains);
+      }
+    } catch (err) {
+      console.error('Error loading bootstrap in AppContext:', err);
+    }
+  }, [getAuthToken]);
+
+  const refreshPapers = useCallback(async () => {
+    await loadBootstrap();
+  }, [loadBootstrap]);
+
+  const refreshExams = useCallback(async () => {
+    await loadBootstrap();
+  }, [loadBootstrap]);
+
+  const refreshAllStaticData = useCallback(async () => {
+    if (activeDataSource === 'supabase') return;
+    await loadBootstrap();
+  }, [activeDataSource, loadBootstrap]);
+
   const refreshUsers = useCallback(async () => {
-    if (!db) return { students: [], teachers: [] };
     setIsUsersLoading(true);
     try {
-      const snap = await getDocs(collection(db, 'users'));
-      trackDocumentReads(snap.size, 'users');
-      const studentList = [];
-      const teacherList = [];
-      snap.forEach((docSnap) => {
-        const data = docSnap.data();
-        const depts = Array.isArray(data.departments) && data.departments.length > 0
-          ? data.departments
-          : (data.department ? [data.department] : []);
-        const item = { id: docSnap.id, uid: docSnap.id, departments: depts, ...data };
-        if (data.role === 'teacher') {
-          teacherList.push(item);
-        } else {
-          studentList.push({
-            id: docSnap.id,
-            uid: docSnap.id,
-            name: data.name || (data.email ? data.email.split('@')[0] : 'Unknown Student'),
-            prnNumber: data.prnNumber || 'N/A',
-            email: data.email || '',
-            department: data.department || 'N/A',
-            course: data.course || data.department || 'N/A',
-            semester: data.semester || 'N/A',
-            role: data.role || 'student',
-            ...data
-          });
-        }
+      const token = await getAuthToken();
+      const res = await fetch(`${API_BASE_URL}/api/users`, {
+        headers: { Authorization: `Bearer ${token}` }
       });
-      setStudents(studentList);
-      setTeachers(teacherList);
+      if (!res.ok) return { students: [], teachers: [] };
+      const data = await res.json();
+      const sList = data.students || [];
+      const tList = data.teachers || [];
+      setStudents(sList);
+      setTeachers(tList);
       setHasUsersLoaded(true);
-      return { students: studentList, teachers: teacherList };
+      return { students: sList, teachers: tList };
     } catch (err) {
       console.error('Error fetching users in AppContext:', err);
       return { students: [], teachers: [] };
     } finally {
       setIsUsersLoading(false);
     }
-  }, []);
+  }, [getAuthToken]);
 
-  // On-Demand loader for users (students & teachers)
-  // Ensures 950+ student accounts are ONLY fetched when accessing User Management or Students Directory,
-  // and stays cached in AppContext memory for 0-read subsequent tab switches.
   const loadUsersOnDemand = useCallback(async (force = false) => {
-    if (!db) return;
     if (hasUsersLoaded && !force && (students.length > 0 || teachers.length > 0)) {
       return { students, teachers };
     }
     return await refreshUsers();
   }, [hasUsersLoaded, students, teachers, refreshUsers]);
 
-  const refreshPapers = useCallback(async () => {
-    if (!db) return;
+  const refreshQuestions = useCallback(async (paperId = null) => {
     try {
-      const snap = await getDocs(collection(db, 'papers'));
-      trackDocumentReads(snap.size, 'papers');
-      const list = [];
-      snap.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
+      const token = await getAuthToken();
+      const url = paperId
+        ? `${API_BASE_URL}/api/questions?paperId=${encodeURIComponent(paperId)}`
+        : `${API_BASE_URL}/api/questions`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${token}` }
       });
-      setPapers(list);
-    } catch (err) {
-      console.error('Error fetching papers in AppContext:', err);
-    }
-  }, []);
-
-  const refreshExams = useCallback(async () => {
-    if (!db) return;
-    try {
-      const snap = await getDocs(collection(db, 'exams'));
-      trackDocumentReads(snap.size, 'overview');
-      const list = [];
-      snap.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
-      });
-      setExams(list);
-    } catch (err) {
-      console.error('Error fetching exams in AppContext:', err);
-    }
-  }, []);
-
-  const refreshQuestions = useCallback(async () => {
-    if (!db) return;
-    try {
-      const snap = await getDocs(collection(db, 'questions'));
-      trackDocumentReads(snap.size, 'questionbank');
-      const list = [];
-      snap.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
-      });
-      setQuestions(list);
+      if (!res.ok) return [];
+      const data = await res.json();
+      const qList = data.questions || [];
+      setQuestions(qList);
+      return qList;
     } catch (err) {
       console.error('Error fetching questions in AppContext:', err);
+      return [];
     }
-  }, []);
+  }, [getAuthToken]);
 
-  // On-Demand loader for recent attempts (strictly past 2 days / 48 hours for faculty view)
   const loadHistoricalAttempts = useCallback(async () => {
-    if (!db) return [];
     setIsHistoryLoading(true);
     try {
-      // 7-day cutoff (168 hours) — ensures Monday morning dashboard queries cleanly capture Friday, Saturday, and Sunday exams
-      const cutoff7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-      const attemptsQuery = query(
-        collection(db, 'exam_attempts'),
-        where('startedAt', '>=', cutoff7d)
-      );
-
-      const snap = await getDocs(attemptsQuery);
-      trackDocumentReads(snap.size, 'history');
-      const list = [];
-      snap.forEach((docSnap) => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
+      const token = await getAuthToken();
+      const res = await fetch(`${API_BASE_URL}/api/attempts/recent?days=7`, {
+        headers: { Authorization: `Bearer ${token}` }
       });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const list = data.attempts || [];
       setAttempts(list);
       setHasHistoryLoaded(true);
       return list;
@@ -586,112 +466,84 @@ export function AppProvider({ children }) {
     } finally {
       setIsHistoryLoading(false);
     }
-  }, []);
+  }, [getAuthToken]);
 
-  const refreshAllStaticData = useCallback(async () => {
-    // If Supabase archive mode is active, papers and exams are already provided by master archive with 0 Firestore reads.
-    if (activeDataSource === 'supabase') {
-      return;
-    }
-    // In Firebase Live mode, load only the current question papers and exams sets.
-    // Heavy collections (950+ student users, 6,100+ questions, past attempts) are loaded strictly ON-DEMAND when their tabs are opened.
-    await Promise.all([
-      refreshPapers(),
-      refreshExams()
-    ]);
-  }, [activeDataSource, refreshPapers, refreshExams]);
-
-  // Initial load of static collections once when user logs in
+  // Initial bootstrap once when user logs in
   const hasLoadedStaticDataRef = useRef(false);
   useEffect(() => {
-    if (!db || !user?.uid || hasLoadedStaticDataRef.current) return;
+    if (!user?.uid || hasLoadedStaticDataRef.current) return;
     hasLoadedStaticDataRef.current = true;
-    refreshAllStaticData();
+    loadBootstrap();
+  }, [user?.uid, loadBootstrap]);
 
-    // Fetch allowed domains once
-    getDocs(collection(db, 'allowed_domains')).then((snapshot) => {
-      const domains = [];
-      snapshot.forEach((docSnap) => {
-        if (docSnap.data().isActive !== false) {
-          domains.push(docSnap.id);
-        }
-      });
-      if (domains.length > 0) setAllowedDomains(domains);
-    }).catch(err => console.error('Error fetching allowed_domains:', err));
-  }, [user?.uid, refreshAllStaticData]);
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // SOLUTION A: DATE-SCOPED LIVE ATTEMPTS LISTENER (Today / Rolling 24 Hours Only)
-  // ─────────────────────────────────────────────────────────────────────────────
+  // Real-Time SSE Live Attempts Stream (replaces Firestore onSnapshot — 0 Firestore reads!)
   useEffect(() => {
-    if (!db || !user?.uid || !isLiveSyncActive) return;
+    if (!user?.uid || !isLiveSyncActive) return;
 
-    // Rolling 24-hour cutoff — captures any ongoing exam without loading past months
-    const cutoffDate = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    let es = null;
+    let cancelled = false;
 
-    const attemptsQuery = query(
-      collection(db, 'exam_attempts'),
-      where('startedAt', '>=', cutoffDate)
-    );
+    (async () => {
+      const token = await getAuthToken();
+      if (cancelled || !token) return;
 
-    const unsubAttempts = onSnapshot(attemptsQuery, (snapshot) => {
-      // In onSnapshot, initial load charges snapshot.size reads; subsequent updates charge docChanges().length reads
-      const readCount = snapshot.docChanges().length > 0 ? snapshot.docChanges().length : snapshot.size;
-      if (readCount > 0) {
-        trackDocumentReads(readCount, 'live');
-      }
+      es = new EventSource(`${API_BASE_URL}/api/live-stream?token=${encodeURIComponent(token)}`);
 
-      const liveList = [];
-      snapshot.forEach((docSnap) => {
-        liveList.push({ id: docSnap.id, ...docSnap.data() });
+      es.addEventListener('snapshot', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (Array.isArray(data.attempts)) {
+            setAttempts(prev => {
+              if (prev.length === 0) return data.attempts;
+              const liveMap = new Map(data.attempts.map(item => [item.id, item]));
+              const cutoff7dMs = Date.now() - (7 * 24 * 60 * 60 * 1000);
+              const updated = prev
+                .filter(oldItem => {
+                  const t = new Date(oldItem.startedAt || oldItem.submittedAt || 0).getTime();
+                  return !t || t >= cutoff7dMs;
+                })
+                .map(oldItem => liveMap.has(oldItem.id) ? liveMap.get(oldItem.id) : oldItem);
+              const existingIds = new Set(updated.map(p => p.id));
+              data.attempts.forEach(item => {
+                if (!existingIds.has(item.id)) updated.push(item);
+              });
+              return updated;
+            });
+          }
+        } catch (_) {}
       });
 
-      setAttempts(prev => {
-        const cutoff7dMs = Date.now() - (7 * 24 * 60 * 60 * 1000);
-        // If history is not yet populated, use live list
-        if (prev.length === 0) return liveList;
-
-        const liveMap = new Map(liveList.map(item => [item.id, item]));
-        // Keep records within 7 days
-        const updated = prev
-          .filter(oldItem => {
-            const t = new Date(oldItem.startedAt || oldItem.submittedAt || 0).getTime();
-            return !t || t >= cutoff7dMs;
-          })
-          .map(oldItem => liveMap.has(oldItem.id) ? liveMap.get(oldItem.id) : oldItem);
-
-        const existingIds = new Set(updated.map(p => p.id));
-        liveList.forEach(item => {
-          if (!existingIds.has(item.id)) updated.push(item);
-        });
-        return updated;
+      es.addEventListener('attempt_upsert', (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          const att = data.attempt;
+          if (!att || !att.id) return;
+          setAttempts(prev => {
+            const idx = prev.findIndex(item => item.id === att.id);
+            if (idx >= 0) {
+              const copy = [...prev];
+              copy[idx] = att;
+              return copy;
+            }
+            return [att, ...prev];
+          });
+        } catch (_) {}
       });
-    }, (err) => console.error('Error syncing 24h exam_attempts in AppContext:', err));
 
-    return () => unsubAttempts();
-  }, [user?.uid, isLiveSyncActive]);
+      es.addEventListener('attempt_cleared', () => {
+        loadHistoricalAttempts();
+      });
 
-  // Global Policies loader
-  const hasLoadedPoliciesRef = useRef(false);
-  useEffect(() => {
-    if (!user?.uid || hasLoadedPoliciesRef.current) return;
-    hasLoadedPoliciesRef.current = true;
-    const loadConfig = async () => {
-      try {
-        const token = await getAuthToken();
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const response = await fetch(`${API_BASE_URL}/admin/policies`, { headers });
-        if (response.ok) {
-          const data = await response.json();
-          setDefaultDuration(data.defaultDuration || 45);
-          setWarningThreshold(data.warningThreshold || 3);
-        }
-      } catch (err) {
-        console.error('Failed to load settings config from API:', err);
-      }
+      es.onerror = () => {
+        // EventSource auto-reconnects seamlessly
+      };
+    })();
+
+    return () => {
+      cancelled = true;
+      if (es) es.close();
     };
-    loadConfig();
-  }, [user?.uid, getAuthToken]);
+  }, [user?.uid, isLiveSyncActive, getAuthToken, loadHistoricalAttempts]);
 
   const value = useMemo(() => ({
     user,
@@ -722,13 +574,11 @@ export function AppProvider({ children }) {
     warningThreshold,
     setWarningThreshold,
     getAuthToken,
-    // Realtime Sync & Auto-Pause controls
     isLiveSyncActive,
     isIdlePaused,
     pauseReason,
     resumeLiveSync,
     toggleLiveSync,
-    // Unified Data Source Controls
     activeDataSource,
     setActiveDataSource,
     supabaseOverview,
@@ -738,21 +588,17 @@ export function AppProvider({ children }) {
     setArchiveParticipantsCache,
     isSupabaseLoading,
     loadSupabaseArchiveData,
-    // On-Demand Users Loader & State
     loadUsersOnDemand,
     isUsersLoading,
     hasUsersLoaded,
-    // Static Data Refreshers
     refreshAllStaticData,
     refreshUsers,
     refreshPapers,
     refreshExams,
     refreshQuestions,
-    // Historical Attempts Loader
     loadHistoricalAttempts,
     isHistoryLoading,
     hasHistoryLoaded,
-    // System Maintenance
     maintenanceConfig,
     setMaintenanceConfig
   }), [

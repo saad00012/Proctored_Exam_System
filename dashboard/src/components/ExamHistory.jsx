@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import API_BASE_URL from '../config';
-import { db } from '../firebase';
-import { collection, doc, getDoc, getDocs, query, where } from 'firebase/firestore';
 import { exportStyledExcelGradeSheet, printCollegeGradeSheet } from '../utils/gradeSheetExporter';
 
 function ExamHistory({ user }) {
@@ -155,14 +153,17 @@ function ExamHistory({ user }) {
         }
       }
 
-      // 3. Fallback Tier 3: Direct On-Demand Live Firestore query (Zero batch cost, strictly single paper)
-      if (db) {
-        const targetPid = resolvedPaperId || rawPaperId;
-        if (targetPid) {
-          try {
-            const snap = await getDocs(query(collection(db, 'questions'), where('paperId', '==', targetPid)));
-            if (!snap.empty) {
-              const liveQs = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+      // 3. Fallback Tier 3: Live VPS API /api/questions?paperId=
+      const targetPid = resolvedPaperId || rawPaperId;
+      if (targetPid) {
+        try {
+          const qRes = await fetch(`${API_BASE_URL}/api/questions?paperId=${encodeURIComponent(targetPid)}`, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (qRes.ok) {
+            const qData = await qRes.json();
+            if (Array.isArray(qData.questions) && qData.questions.length > 0) {
+              const liveQs = qData.questions.sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
               setReviewQuestionsCache(prev => ({
                 ...prev,
                 [targetPid]: liveQs,
@@ -172,25 +173,9 @@ function ExamHistory({ user }) {
               setReviewLoading(false);
               return;
             }
-          } catch (fsErr) {
-            console.warn('Firestore paperId fallback query warning:', fsErr);
           }
-        }
-
-        // Tier 3b: If answer question IDs exist, retrieve directly by document ID
-        if (questionIds.length > 0) {
-          try {
-            const docSnaps = await Promise.all(questionIds.slice(0, 50).map(qid => getDoc(doc(db, 'questions', qid)).catch(() => null)));
-            const liveQs = docSnaps.filter(s => s && s.exists()).map(s => ({ id: s.id, ...s.data() }));
-            if (liveQs.length > 0) {
-              const cacheKey = targetPid || attemptId || 'resolved';
-              setReviewQuestionsCache(prev => ({ ...prev, [cacheKey]: liveQs }));
-              setReviewLoading(false);
-              return;
-            }
-          } catch (fsDocErr) {
-            console.warn('Firestore question doc IDs lookup warning:', fsDocErr);
-          }
+        } catch (apiErr) {
+          console.warn('VPS API paperId fallback warning:', apiErr);
         }
       }
     } catch (err) {
