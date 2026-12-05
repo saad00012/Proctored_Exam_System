@@ -392,6 +392,7 @@ router.post('/start-exam', verifyToken, async (req, res) => {
     });
 
     const paperPassingPercentage = Number(paperObj.passingPercentage) > 0 ? Number(paperObj.passingPercentage) : 40;
+    const currentAttempt = priorAttempts.find(a => a.id === attemptId);
 
     publishLiveEvent('attempt_update', { attemptId, studentId, paperId, status: 'started' }).catch(() => {});
 
@@ -399,6 +400,10 @@ router.post('/start-exam', verifyToken, async (req, res) => {
       message: 'Exam session started',
       sessionId: attemptId,
       paperId,
+      studentName,
+      warningThreshold,
+      deviceAdminBypass: Boolean(currentAttempt?.deviceAdminBypass),
+      answers: currentAttempt?.answers || {},
       remainingTimeSeconds: calculatedTimeLeft,
       warningsCount: subjectWarningsCount,
       passingPercentage: paperPassingPercentage,
@@ -603,7 +608,8 @@ router.post('/heartbeat', verifyToken, async (req, res) => {
       if (finalRemainingSeconds > -HEARTBEAT_GRACE_SECONDS && (now - cachedSession.lastWriteAt < 180000)) {
         return res.json({
           status: 'started',
-          remainingTimeSeconds: finalRemainingSeconds
+          remainingTimeSeconds: finalRemainingSeconds,
+          deviceAdminBypass: Boolean(cachedSession.deviceAdminBypass)
         });
       }
     }
@@ -710,6 +716,7 @@ router.post('/heartbeat', verifyToken, async (req, res) => {
           startedAtMs: startedAt,
           paperDuration,
           overrideTimeSeconds: attempt.overrideTimeSeconds || 0,
+          deviceAdminBypass: Boolean(attempt.deviceAdminBypass),
           lastWriteAt: now
         });
       }
@@ -725,7 +732,8 @@ router.post('/heartbeat', verifyToken, async (req, res) => {
 
     res.json({
       status: returnStatus,
-      remainingTimeSeconds: returnRemaining
+      remainingTimeSeconds: returnRemaining,
+      deviceAdminBypass: Boolean(attempt?.deviceAdminBypass)
     });
   } catch (error) {
     console.error('Error in /heartbeat:', error);

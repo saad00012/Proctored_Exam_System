@@ -43,9 +43,8 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
 import edu.dnyanshree.exam.BuildConfig
+import java.net.URLEncoder
 import edu.dnyanshree.exam.data.network.ExamNetworkService
 import edu.dnyanshree.exam.theme.*
 import kotlinx.coroutines.CoroutineScope
@@ -82,24 +81,24 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
     var departments by remember { mutableStateOf(defaultDepartments) }
     var department by remember { mutableStateOf(defaultDepartments.first()) }
     
-    DisposableEffect(Unit) {
-        val listener = FirebaseFirestore.getInstance()
-            .document("settings/departments")
-            .addSnapshotListener { snapshot, error ->
-                if (error == null && snapshot != null && snapshot.exists()) {
-                    val list = snapshot.get("list") as? List<*>
-                    val strList = list?.filterIsInstance<String>()
-                    if (!strList.isNullOrEmpty()) {
-                        val merged = (strList + defaultDepartments).distinct()
-                        departments = merged
-                        if (!merged.contains(department)) {
-                            department = merged.first()
-                        }
+    LaunchedEffect(Unit) {
+        try {
+            val resp = makeApiRequest("/api/departments", "GET", "")
+            val arr = resp.optJSONArray("list")
+            if (arr != null && arr.length() > 0) {
+                val strList = (0 until arr.length()).mapNotNull { i ->
+                    arr.optString(i).takeIf { it.isNotBlank() }
+                }
+                if (strList.isNotEmpty()) {
+                    val merged = (strList + defaultDepartments).distinct()
+                    departments = merged
+                    if (!merged.contains(department)) {
+                        department = merged.first()
                     }
                 }
             }
-        onDispose {
-            listener.remove()
+        } catch (_: Exception) {
+            // Keep defaultDepartments on offline/error
         }
     }
     
@@ -570,13 +569,14 @@ private fun handleLogin(
     scope.launch {
 
 
-        // Domain Whitelist Check
+        // Domain Whitelist Check via VPS API
         val domain = email.substringAfter("@", "").trim().lowercase()
         var isDomainValid = (domain == "dnyanshree.edu.in")
         try {
-            val domainDoc = FirebaseFirestore.getInstance().collection("allowed_domains").document(domain).get().await()
-            if (domainDoc.exists()) {
-                isDomainValid = domainDoc.getBoolean("isActive") == true
+            val encodedDomain = URLEncoder.encode(domain, "UTF-8")
+            val domainResp = makeApiRequest("/api/check-domain?domain=$encodedDomain", "GET", "")
+            if (domainResp.has("allowed")) {
+                isDomainValid = domainResp.optBoolean("allowed", false)
             }
         } catch (e: Exception) {
             isDomainValid = (domain == "dnyanshree.edu.in")
@@ -610,25 +610,28 @@ private fun handleLogin(
                             if (tokenTask.isSuccessful) {
                                 val token = tokenTask.result?.token ?: ""
                                 
-                                // Save FCM token and sync emailVerified status to Firestore
+                                // Save FCM token and sync emailVerified status to VPS backend
                                 com.google.firebase.messaging.FirebaseMessaging.getInstance().token
                                     .addOnSuccessListener { fcmToken ->
-                                        FirebaseFirestore.getInstance().collection("users").document(user.uid)
-                                            .update(mapOf(
-                                                "fcmToken" to fcmToken,
-                                                "emailVerified" to true
-                                            ))
-                                            .addOnFailureListener {
-                                                // Fallback if update fails
-                                                FirebaseFirestore.getInstance().collection("users").document(user.uid)
-                                                    .update("emailVerified", true)
-                                                    .addOnFailureListener { /* silent */ }
-                                            }
+                                        scope.launch {
+                                            try {
+                                                val body = JSONObject().apply {
+                                                    put("fcmToken", fcmToken)
+                                                    put("emailVerified", true)
+                                                }.toString()
+                                                makeApiRequest("/api/me/fcm-token", "POST", body, token)
+                                            } catch (_: Exception) { /* silent */ }
+                                        }
                                     }
                                     .addOnFailureListener {
-                                        FirebaseFirestore.getInstance().collection("users").document(user.uid)
-                                            .update("emailVerified", true)
-                                            .addOnFailureListener { /* silent */ }
+                                        scope.launch {
+                                            try {
+                                                val body = JSONObject().apply {
+                                                    put("emailVerified", true)
+                                                }.toString()
+                                                makeApiRequest("/api/me/fcm-token", "POST", body, token)
+                                            } catch (_: Exception) { /* silent */ }
+                                        }
                                     }
                                 
                                 scope.launch {
@@ -681,45 +684,8 @@ private fun handleRegisterStart(
                 return@launch
             }
 
-            var allowed = false
-            val firestore = FirebaseFirestore.getInstance()
-            try {
-                // Check Firestore allowed_domains collection
-                val domainDoc = firestore.collection("allowed_domains").document(domain).get().await()
-                if (domainDoc.exists()) {
-                    allowed = domainDoc.getBoolean("isActive") == true
-                } else {
-                    allowed = (domain == "dnyanshree.edu.in")
-                }
-            } catch (e: Exception) {
-                // Offline fallback - strictly lock to primary college domain
-                allowed = (domain == "dnyanshree.edu.in")
-            }
-
-            if (!allowed) {
-                onLoading(false)
-                onError("Registration rejected: @$domain is not a whitelisted college domain. Please use your @dnyanshree.edu.in email.")
-                return@launch
-            }
-
-            // Step 2: Validate PRN uniqueness directly in Firestore
-            try {
-                val prnQuery = firestore.collection("users")
-                    .whereEqualTo("prnNumber", cleanPrn)
-                    .limit(1)
-                    .get()
-                    .await()
-
-                if (!prnQuery.isEmpty) {
-                    onLoading(false)
-                    onError("PRN $cleanPrn is already registered. If this is your account, please log in.")
-                    return@launch
-                }
-            } catch (e: Exception) {
-                android.util.Log.w("AuthScreen", "Could not check PRN uniqueness offline: ${e.message}")
-            }
-
-            // Step 3: Backend validation (domain + PRN uniqueness)
+            // Step 1: Validate domain & PRN uniqueness via VPS Backend (/register-check)
+            var allowed = (domain == "dnyanshree.edu.in")
             try {
                 val checkBody = JSONObject().apply {
                     put("email", email)
@@ -738,7 +704,17 @@ private fun handleRegisterStart(
                     return@launch
                 }
             } catch (e: Exception) {
-                // Keep Firestore whitelist evaluation if network failed
+                val msg = e.message ?: ""
+                if (msg.contains("PRN", ignoreCase = true) || msg.contains("whitelisted", ignoreCase = true) || msg.contains("Maintenance", ignoreCase = true)) {
+                    onLoading(false)
+                    onError(msg)
+                    return@launch
+                }
+                if (!allowed) {
+                    onLoading(false)
+                    onError("Registration rejected: @$domain is not a whitelisted college domain. Please use your @dnyanshree.edu.in email.")
+                    return@launch
+                }
             }
 
             // Step 4: Create user in Firebase Auth
@@ -755,24 +731,7 @@ private fun handleRegisterStart(
                                 .build()
                         )
 
-                        // Directly write full profile to Firestore
-                        val firestore = FirebaseFirestore.getInstance()
-                        val cleanPrn = prn.trim().uppercase()
-                        val profileMap = hashMapOf(
-                            "uid" to (user?.uid ?: ""),
-                            "name" to name,
-                            "email" to email,
-                            "phoneNumber" to phone,
-                            "role" to "student",
-                            "department" to department,
-                            "semester" to semester,
-                            "prnNumber" to cleanPrn,
-                            "collegeDomain" to email.substringAfter("@"),
-                            "createdAt" to FieldValue.serverTimestamp()
-                        )
-                        user?.uid?.let { uid ->
-                            firestore.collection("users").document(uid).set(profileMap)
-                        }
+                        val cleanPrnUpper = prn.trim().uppercase()
 
                         // Send verification email link natively and await network dispatch
                         user?.sendEmailVerification()?.addOnCompleteListener { emailTask ->
@@ -780,7 +739,7 @@ private fun handleRegisterStart(
                                 android.util.Log.w("AuthScreen", "sendEmailVerification failed: ${emailTask.exception?.message}")
                             }
 
-                            // Step 3: Sync profile with backend
+                            // Step 3: Create profile in VPS PostgreSQL backend
                             user.getIdToken(true).addOnCompleteListener { tokenTask ->
                                 val token = tokenTask.result?.token ?: ""
                                 scope.launch {
@@ -791,14 +750,13 @@ private fun handleRegisterStart(
                                             put("role", "student")
                                             put("department", department)
                                             put("semester", semester)
-                                            put("prnNumber", cleanPrn)
+                                            put("prnNumber", cleanPrnUpper)
                                         }.toString()
 
                                         if (token.isNotEmpty()) {
                                             makeApiRequest("/create-profile", "POST", profileBody, token)
                                         }
                                     } catch (e: Exception) {
-                                        // Non-blocking: Firestore direct write already succeeded
                                         e.printStackTrace()
                                     } finally {
                                         onLoading(false)

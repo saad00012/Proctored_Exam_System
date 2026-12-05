@@ -8,7 +8,7 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
-import com.google.firebase.firestore.FirebaseFirestore
+import edu.dnyanshree.exam.data.network.ExamNetworkService
 import edu.dnyanshree.exam.ui.auth.AuthScreen
 import edu.dnyanshree.exam.ui.main.MainScreen
 import edu.dnyanshree.exam.ui.exam.ExamScreen
@@ -49,37 +49,33 @@ fun MainNavigation() {
 
     LaunchedEffect(Unit) {
         try {
-            val firestore = FirebaseFirestore.getInstance()
-            firestore.collection("settings").document("app_version")
-                .addSnapshotListener { snapshot, error ->
-                    if (error != null || snapshot == null || !snapshot.exists()) return@addSnapshotListener
-                    val minVersion = snapshot.getLong("minRequiredVersionCode")?.toInt() ?: 1
-                    val latestVersion = snapshot.getLong("latestVersionCode")?.toInt() ?: 1
-                    val latestName = snapshot.getString("latestVersionName") ?: "1.0"
-                    val url = snapshot.getString("apkDownloadUrl") ?: ""
-                    val notes = snapshot.getString("releaseNotes") ?: ""
-                    val isForce = snapshot.getBoolean("forceUpdate") ?: false
+            val networkService = ExamNetworkService()
+            val response = networkService.makeApiRequest("/admin/app-version", "GET")
+            val minVersion = response.optInt("minRequiredVersionCode", 1)
+            val latestVersion = response.optInt("latestVersionCode", 1)
+            val latestName = response.optString("latestVersionName", "1.0")
+            val url = response.optString("apkDownloadUrl", "")
+            val notes = response.optString("releaseNotes", "")
+            val isForce = response.optBoolean("forceUpdate", false)
 
-                    val currentVersionCode = BuildConfig.VERSION_CODE
+            val currentVersionCode = BuildConfig.VERSION_CODE
+            val isMandatoryLock = isForce && (currentVersionCode < minVersion)
+            val isOptionalUpdate = !isForce && (currentVersionCode < latestVersion)
 
-                    val isMandatoryLock = isForce && (currentVersionCode < minVersion)
-                    val isOptionalUpdate = !isForce && (currentVersionCode < latestVersion)
-
-                    if (isMandatoryLock || isOptionalUpdate) {
-                        updateInfo = AppVersionInfo(
-                            minRequiredVersionCode = minVersion,
-                            latestVersionCode = latestVersion,
-                            latestVersionName = latestName,
-                            apkDownloadUrl = url,
-                            releaseNotes = notes,
-                            forceUpdate = isMandatoryLock
-                        )
-                    } else {
-                        updateInfo = null
-                    }
-                }
+            if (isMandatoryLock || isOptionalUpdate) {
+                updateInfo = AppVersionInfo(
+                    minRequiredVersionCode = minVersion,
+                    latestVersionCode = latestVersion,
+                    latestVersionName = latestName,
+                    apkDownloadUrl = url,
+                    releaseNotes = notes,
+                    forceUpdate = isMandatoryLock
+                )
+            } else {
+                updateInfo = null
+            }
         } catch (e: Exception) {
-            android.util.Log.w("MainNavigation", "Could not attach version listener: ${e.message}")
+            android.util.Log.w("MainNavigation", "Could not fetch app version: ${e.message}")
         }
     }
 

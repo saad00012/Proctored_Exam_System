@@ -39,7 +39,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -128,8 +127,7 @@ fun ExamScreen(
         }
     }
 
-    // Firestore & Auth handles
-    val firestore = remember { FirebaseFirestore.getInstance() }
+    // Auth handles
     val currentUser = remember { FirebaseAuth.getInstance().currentUser }
     val studentId = currentUser?.uid ?: ""
     val studentNameState = remember { mutableStateOf(currentUser?.displayName ?: "Student") }
@@ -155,18 +153,23 @@ fun ExamScreen(
         isDeviceAdminActive = devicePolicyManager.isAdminActive(adminComponent)
     }
 
-    // Sync Device Admin bypass exemption from teacher's LiveMonitor in real time
-    DisposableEffect(attemptId) {
-        val listener = firestore.collection("exam_attempts").document(attemptId)
-            .addSnapshotListener { snapshot, _ ->
-                if (snapshot != null && snapshot.exists()) {
-                    val bypassed = snapshot.getBoolean("deviceAdminBypass") ?: false
-                    if (bypassed) {
+    // Poll VPS backend for Device Admin bypass exemption from teacher's LiveMonitor while waiting
+    LaunchedEffect(paperId, isDeviceAdminActive, isDeviceAdminBypassed) {
+        if (currentUser == null || paperId.isEmpty() || isDeviceAdminActive || isDeviceAdminBypassed) return@LaunchedEffect
+        while (!isDeviceAdminActive && !isDeviceAdminBypassed) {
+            try {
+                val token = currentUser.getIdToken(false).await()?.token ?: ""
+                if (token.isNotEmpty()) {
+                    val encodedPaperId = java.net.URLEncoder.encode(paperId, "UTF-8")
+                    val statusResp = makeApiRequest("/api/student/attempt-status?paperId=$encodedPaperId", "GET", "", token)
+                    if (statusResp.optBoolean("deviceAdminBypass", false)) {
                         isDeviceAdminBypassed = true
+                        break
                     }
                 }
-            }
-        onDispose { listener.remove() }
+            } catch (_: Exception) {}
+            delay(5000L)
+        }
     }
 
     // Telephony Call State checking
@@ -335,26 +338,10 @@ fun ExamScreen(
                                 }
                             }
 
-                            if (!success && currentUser != null) {
-                                // Try fallback writing directly to Firestore
-                                try {
-                                    val doc = firestore.collection("exam_attempts").document(attemptId).get().await()
-                                    if (doc.exists()) {
-                                        val curWarnings = doc.getLong("warnings") ?: 0
-                                        firestore.collection("exam_attempts").document(attemptId).update(
-                                            mapOf(
-                                                "status" to "exited_on_violation",
-                                                "warnings" to curWarnings + 1
-                                            )
-                                        ).await()
-                                    }
-                                } catch (_: Exception) {}
+                            // Navigate to login screen (onViolationSignOut handles signOut + isAuthenticated reset)
+                            withContext(Dispatchers.Main) {
+                                onViolationSignOut()
                             }
-                            
-                                // Navigate to login screen (onViolationSignOut handles signOut + isAuthenticated reset)
-                                withContext(Dispatchers.Main) {
-                                    onViolationSignOut()
-                                }
                         } catch (_: Exception) {
                             // Safe fallback exit — still send to login
                             withContext(Dispatchers.Main) {
@@ -466,12 +453,8 @@ fun ExamScreen(
 
         try {
             val token = if (currentUser != null) {
-                try {
-                    val userDoc = firestore.collection("users").document(studentId).get().await()
-                    studentNameState.value = userDoc.getString("name") ?: currentUser.email?.substringBefore("@") ?: "Student"
-                } catch (_: Exception) {
-                    studentNameState.value = currentUser.email?.substringBefore("@") ?: "Student"
-                }
+                studentNameState.value = currentUser.displayName?.takeIf { it.isNotBlank() }
+                    ?: currentUser.email?.substringBefore("@") ?: "Student"
                 currentUser.getIdToken(true).await().token ?: ""
             } else {
                 ""
@@ -488,6 +471,14 @@ fun ExamScreen(
             val serverPaperId = startResponse.optString("paperId", paperId)
             activePaperId = serverPaperId
             attemptId = "${studentId}_${activePaperId}"
+
+            val serverStudentName = startResponse.optString("studentName", "")
+            if (serverStudentName.isNotBlank()) {
+                studentNameState.value = serverStudentName
+            }
+            if (startResponse.optBoolean("deviceAdminBypass", false)) {
+                isDeviceAdminBypassed = true
+            }
 
             val serverRemainingSeconds = startResponse.getInt("remainingTimeSeconds")
             val serverWarningsCount = startResponse.optInt("warningsCount", 0)
@@ -515,39 +506,28 @@ fun ExamScreen(
 
             // Merge server answers if any with local answers
             val localAnswers = offlineAnswerManager.getLocalAnswers(activePaperId)
-            selectedAnswers = localAnswers
+            val serverAnswersObj = startResponse.optJSONObject("answers")
+            val mergedAnswers = localAnswers.toMutableMap()
+            if (serverAnswersObj != null) {
+                val keys = serverAnswersObj.keys()
+                while (keys.hasNext()) {
+                    val qId = keys.next()
+                    if (!mergedAnswers.containsKey(qId)) {
+                        mergedAnswers[qId] = serverAnswersObj.optInt(qId)
+                    }
+                }
+            }
+            selectedAnswers = mergedAnswers
             pendingSyncCount = offlineAnswerManager.getPendingCount(activePaperId)
 
-            // Fetch warning threshold dynamically
+            // Warning threshold from /start-exam (or fallback /admin/policies in mock mode)
             if (!isMockMode) {
-                try {
-                    val configDoc = firestore.collection("settings").document("config").get().await()
-                    if (configDoc.exists()) {
-                        warningThreshold = configDoc.getLong("warningThreshold")?.toInt() ?: 3
-                    }
-                } catch (_: Exception) {
-                    // Ignore
-                }
+                warningThreshold = startResponse.optInt("warningThreshold", 3)
             } else {
-
                 try {
                     val policiesResponse = makeApiRequest("/admin/policies", "GET", "")
                     warningThreshold = policiesResponse.optInt("warningThreshold", 3)
                 } catch (_: Exception) {}
-            }
-
-            // Sync any existing answers
-            if (!isMockMode) {
-                try {
-                    val attemptDoc = firestore.collection("exam_attempts").document(attemptId).get().await()
-                    if (attemptDoc.exists()) {
-                        @Suppress("UNCHECKED_CAST")
-                        val savedAnswers = attemptDoc.get("answers") as? Map<String, Long> ?: emptyMap()
-                        selectedAnswers = savedAnswers.mapValues { it.value.toInt() }
-                    }
-                } catch (_: Exception) {
-                    // Ignore
-                }
             }
 
             // 3. Parse questions directly from server response
@@ -685,6 +665,9 @@ fun ExamScreen(
                     }.toString()
 
                     val response = makeApiRequest("/heartbeat", "POST", requestBody, token)
+                    if (response.optBoolean("deviceAdminBypass", false)) {
+                        isDeviceAdminBypassed = true
+                    }
                     val status = response.getString("status")
                     
                     if (status == "submitted" || status == "blocked_pending_review" || status == "malpractice_failed" || status == "exited_on_violation") {

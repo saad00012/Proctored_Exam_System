@@ -13,7 +13,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import android.content.Context
@@ -115,7 +115,6 @@ fun MainScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val firestore = remember { FirebaseFirestore.getInstance() }
     val auth = remember { FirebaseAuth.getInstance() }
     val currentUser = auth.currentUser
     val studentId = currentUser?.uid ?: ""
@@ -125,8 +124,6 @@ fun MainScreen(
     var examsList by remember { mutableStateOf<List<ExamPaperItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var refreshTrigger by remember { mutableStateOf(0) }
-    var cachedPapersSnapshot by remember { mutableStateOf<com.google.firebase.firestore.QuerySnapshot?>(null) }
-    var forceRefreshPapers by remember { mutableStateOf(false) }
 
     var studentName by remember { mutableStateOf("Student") }
     var studentEmail by remember { mutableStateOf("") }
@@ -157,99 +154,73 @@ fun MainScreen(
     val adminComponent = ComponentName(context, MyDeviceAdminReceiver::class.java)
     val isDeviceAdminActive = devicePolicyManager.isAdminActive(adminComponent)
 
-    // Real-time listener: auto-refresh when teacher approves/denies blocked attempt
-    DisposableEffect(studentId) {
-        if (studentId.isEmpty()) return@DisposableEffect onDispose {}
-        val reg = firestore.collection("exam_attempts")
-            .whereEqualTo("studentId", studentId)
-            .addSnapshotListener { snapshot, _ ->
-                if (snapshot != null) refreshTrigger++
-            }
-        onDispose {
-            reg.remove()
+    // Periodic lobby refresh (replaces Firestore snapshot listener for teacher approve/deny/start-exam)
+    LaunchedEffect(studentId) {
+        if (studentId.isEmpty()) return@LaunchedEffect
+        while (true) {
+            delay(12_000L)
+            refreshTrigger++
         }
     }
 
-    // Fetch published papers and group by subject
+    // Fetch published papers, profile, and attempts from VPS backend
     LaunchedEffect(refreshTrigger) {
-        loading = true
+        if (examsList.isEmpty()) loading = true
         try {
             studentEmail = currentUser?.email ?: ""
-            if (currentUser != null) {
-                try {
-                    val userDoc = firestore.collection("users").document(studentId).get().await()
-                    if (userDoc.exists()) {
-                        val fetched = userDoc.getString("name")?.takeIf { it.isNotBlank() && it != "Student" }
-                        studentName = fetched ?: currentUser.displayName?.takeIf { it.isNotBlank() } ?: studentEmail.substringBefore("@")
-                        studentCourse = userDoc.getString("department") ?: "N/A"
-                        studentSemester = userDoc.getString("semester") ?: "N/A"
-                        studentPrn = userDoc.getString("prnNumber") ?: "N/A"
-                    } else {
-                        val fallback = currentUser.displayName?.takeIf { it.isNotBlank() }
-                            ?: (currentUser.email?.substringBefore("@") ?: "Student")
-                        studentName = fallback
-                        studentCourse = "Unassigned"
-                        studentSemester = "N/A"
-                        studentPrn = "N/A"
-                        firestore.collection("users").document(studentId).set(
-                            hashMapOf(
-                                "uid" to studentId,
-                                "name" to fallback,
-                                "email" to (currentUser.email ?: ""),
-                                "role" to "student",
-                                "department" to "Unassigned",
-                                "semester" to "N/A",
-                                "prnNumber" to "N/A",
-                                "collegeDomain" to (currentUser.email?.substringAfter("@") ?: ""),
-                                "createdAt" to com.google.firebase.firestore.FieldValue.serverTimestamp()
-                            )
-                        )
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    studentName = currentUser.displayName ?: (currentUser.email?.substringBefore("@") ?: "Student")
-                }
+            val token = currentUser?.getIdToken(false)?.await()?.token ?: ""
+            if (token.isEmpty()) {
+                loading = false
+                return@LaunchedEffect
             }
 
-            // Fetch published papers once and reuse cached papers during attempt updates to save reads
-            val papersSnapshot = if (cachedPapersSnapshot == null || forceRefreshPapers) {
-                val fresh = firestore.collection("papers").whereEqualTo("status", "published").get().await()
-                cachedPapersSnapshot = fresh
-                forceRefreshPapers = false
-                fresh
+            val lobby = networkService.makeApiRequest("/api/student/lobby", "GET", "", token)
+
+            val userObj = lobby.optJSONObject("user")
+            if (userObj != null) {
+                val fetched = userObj.optString("name", "").takeIf { it.isNotBlank() && it != "Student" }
+                studentName = fetched ?: currentUser?.displayName?.takeIf { it.isNotBlank() } ?: studentEmail.substringBefore("@")
+                studentCourse = userObj.optString("department", "N/A").ifBlank { "N/A" }
+                studentSemester = userObj.optString("semester", "N/A").ifBlank { "N/A" }
+                studentPrn = userObj.optString("prnNumber", "N/A").ifBlank { "N/A" }
             } else {
-                cachedPapersSnapshot!!
+                studentName = currentUser?.displayName ?: (currentUser?.email?.substringBefore("@") ?: "Student")
             }
 
-            val attemptsSnapshot = firestore.collection("exam_attempts")
-                .whereEqualTo("studentId", studentId)
-                .get().await()
-
-            var warningThreshold = 3
-            try {
-                val cfg = firestore.collection("settings").document("config").get().await()
-                if (cfg.exists()) warningThreshold = cfg.getLong("warningThreshold")?.toInt() ?: 3
-            } catch (_: Exception) {}
-
-            val violationAttempts = attemptsSnapshot.documents
-                .filter { it.getString("status") == "exited_on_violation" }
-                .sortedByDescending {
-                    try { it.getTimestamp("startedAt") ?: com.google.firebase.Timestamp.now() }
-                    catch (_: Exception) { com.google.firebase.Timestamp.now() }
+            val papersArray = lobby.optJSONArray("papers")
+            val paperDocs = mutableListOf<JSONObject>()
+            if (papersArray != null) {
+                for (i in 0 until papersArray.length()) {
+                    papersArray.optJSONObject(i)?.let { paperDocs.add(it) }
                 }
+            }
+
+            val attemptsArray = lobby.optJSONArray("attempts")
+            val attemptDocs = mutableListOf<JSONObject>()
+            if (attemptsArray != null) {
+                for (i in 0 until attemptsArray.length()) {
+                    attemptsArray.optJSONObject(i)?.let { attemptDocs.add(it) }
+                }
+            }
+
+            val warningThreshold = lobby.optInt("warningThreshold", 3)
+
+            val violationAttempts = attemptDocs
+                .filter { it.optString("status") == "exited_on_violation" }
+                .sortedByDescending { it.optString("startedAt", "") }
 
             val latestViolation = violationAttempts.firstOrNull()
             if (latestViolation != null) {
-                val violationAttemptId = latestViolation.id
-                val paperId = latestViolation.getString("paperId") ?: ""
-                val paperDoc = papersSnapshot.documents.firstOrNull { it.id == paperId }
-                val violationSubject = paperDoc?.getString("subject") ?: ""
-                if (violationSubject.isNotEmpty()) {
-                    val subjectPaperIds = papersSnapshot.documents
-                        .filter { it.getString("subject") == violationSubject }.map { it.id }
-                    val subjectAttempts = attemptsSnapshot.documents
-                        .filter { subjectPaperIds.contains(it.getString("paperId") ?: "") }
-                    val cumWarnings = subjectAttempts.sumOf { it.getLong("warnings")?.toInt() ?: 0 }
+                val violationAttemptId = latestViolation.optString("id", "")
+                val paperId = latestViolation.optString("paperId", "")
+                val paperDoc = paperDocs.firstOrNull { it.optString("id") == paperId }
+                val violationSubject = paperDoc?.optString("subject", "") ?: ""
+                if (violationSubject.isNotEmpty() && violationAttemptId.isNotEmpty()) {
+                    val subjectPaperIds = paperDocs
+                        .filter { it.optString("subject") == violationSubject }.map { it.optString("id") }
+                    val subjectAttempts = attemptDocs
+                        .filter { subjectPaperIds.contains(it.optString("paperId", "")) }
+                    val cumWarnings = subjectAttempts.sumOf { it.optInt("warnings", 0) }
                     val prefs = context.getSharedPreferences("exam_prefs", Context.MODE_PRIVATE)
                     if (prefs.getString("last_ack_violation", "") != violationAttemptId) {
                         activeWarningCount = cumWarnings
@@ -261,15 +232,18 @@ fun MainScreen(
                 }
             }
 
-            val visiblePaperDocs = papersSnapshot.documents.filter { doc ->
-                val status = doc.getString("status") ?: "published"
-                val isVisible = doc.getBoolean("isVisible") != false
-                val isHidden = doc.getBoolean("isHidden") == true
-                val docDept = doc.getString("department") ?: ""
-                val docSemester = doc.getString("semester") ?: ""
+            val visiblePaperDocs = paperDocs.filter { doc ->
+                val status = doc.optString("status", "published")
+                val isVisible = !doc.has("isVisible") || doc.optBoolean("isVisible", true)
+                val isHidden = doc.optBoolean("isHidden", false)
+                val docDept = doc.optString("department", "")
+                val docSemester = doc.optString("semester", "")
 
                 val deptMatches = if (studentCourse.isNotBlank() && studentCourse != "N/A" && studentCourse != "All" && studentCourse != "Unassigned") {
-                    val docDepts = (doc.get("departments") as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList<String>()
+                    val deptsArr = doc.optJSONArray("departments")
+                    val docDepts = if (deptsArr != null) {
+                        (0 until deptsArr.length()).mapNotNull { deptsArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                    } else emptyList()
                     docDept.isBlank() || docDept.equals("All", ignoreCase = true) || docDepts.any { it.equals("All", ignoreCase = true) || it.equals(studentCourse, ignoreCase = true) } || docDept.equals(studentCourse, ignoreCase = true)
                 } else {
                     true
@@ -285,75 +259,70 @@ fun MainScreen(
             }
 
             val papersByExam = visiblePaperDocs.groupBy { doc ->
-                doc.getString("examId") ?: doc.getString("subject") ?: doc.id
+                doc.optString("examId").takeIf { it.isNotBlank() }
+                    ?: doc.optString("subject").takeIf { it.isNotBlank() }
+                    ?: doc.optString("id")
             }
 
             val items = mutableListOf<ExamPaperItem>()
             papersByExam.forEach { (examGroupKey, subjectPapers) ->
                 val firstPaper = subjectPapers.first()
-                val examTitle = firstPaper.getString("examTitle") ?: firstPaper.getString("examName") ?: firstPaper.getString("title") ?: firstPaper.getString("subject") ?: "Examination"
-                val subject = firstPaper.getString("subject") ?: examTitle
-                val subjectPaperIds = subjectPapers.map { it.id }
-                val subjectAttempts = attemptsSnapshot.documents.filter {
-                    subjectPaperIds.contains(it.getString("paperId") ?: "")
+                val examTitle = firstPaper.optString("examTitle").takeIf { it.isNotBlank() }
+                    ?: firstPaper.optString("examName").takeIf { it.isNotBlank() }
+                    ?: firstPaper.optString("title").takeIf { it.isNotBlank() }
+                    ?: firstPaper.optString("subject").takeIf { it.isNotBlank() }
+                    ?: "Examination"
+                val subject = firstPaper.optString("subject").takeIf { it.isNotBlank() } ?: examTitle
+                val subjectPaperIds = subjectPapers.map { it.optString("id") }
+                val subjectAttempts = attemptDocs.filter {
+                    subjectPaperIds.contains(it.optString("paperId", ""))
                 }
-                val isBlocked = subjectAttempts.any { it.getString("status") == "blocked_pending_review" }
-                val isMalpractice = subjectAttempts.any { it.getString("status") == "malpractice_failed" }
-                // ANY submitted attempt means the student has completed this exam — lock it.
-                val isSubmitted = subjectAttempts.any { it.getString("status") == "submitted" }
-                val activeAttempt = subjectAttempts.firstOrNull { it.getString("status") == "started" }
-                val violationAttempt = subjectAttempts.firstOrNull { it.getString("status") == "exited_on_violation" }
+                val isBlocked = subjectAttempts.any { it.optString("status") == "blocked_pending_review" }
+                val isMalpractice = subjectAttempts.any { it.optString("status") == "malpractice_failed" }
+                val isSubmitted = subjectAttempts.any { it.optString("status") == "submitted" }
+                val activeAttempt = subjectAttempts.firstOrNull { it.optString("status") == "started" }
+                val violationAttempt = subjectAttempts.firstOrNull { it.optString("status") == "exited_on_violation" }
 
                 var finalStatus = "unstarted"
-                var targetPaper = subjectPapers.first().id
+                var targetPaper = firstPaper.optString("id")
 
                 when {
-                    // Hard locks (highest priority)
-                    isBlocked    -> finalStatus = "blocked"
+                    isBlocked -> finalStatus = "blocked"
                     isMalpractice -> finalStatus = "failed"
-
-                    // Student already submitted one set → entire subject is done
-                    isSubmitted  -> finalStatus = "submitted"
-
-                    // Resume an in-progress attempt
+                    isSubmitted -> finalStatus = "submitted"
                     activeAttempt != null -> {
                         finalStatus = "started"
-                        targetPaper = activeAttempt.getString("paperId") ?: ""
+                        targetPaper = activeAttempt.optString("paperId", "")
                     }
-
-                    // Exited on violation → assign a fresh unused set if available
                     violationAttempt != null -> {
-                        val attemptedIds = subjectAttempts.map { it.getString("paperId") ?: "" }
-                        val unusedPaper = subjectPapers.firstOrNull { !attemptedIds.contains(it.id) }
+                        val attemptedIds = subjectAttempts.map { it.optString("paperId", "") }
+                        val unusedPaper = subjectPapers.firstOrNull { !attemptedIds.contains(it.optString("id")) }
                         finalStatus = "unstarted"
-                        targetPaper = unusedPaper?.id ?: (violationAttempt.getString("paperId") ?: "")
+                        targetPaper = unusedPaper?.optString("id") ?: violationAttempt.optString("paperId", "")
                     }
-
-                    // Never attempted — randomly assign an unused set from available sets
                     else -> {
-                        val attemptedIds = subjectAttempts.map { it.getString("paperId") ?: "" }
-                        val unusedPapers = subjectPapers.filter { !attemptedIds.contains(it.id) }
+                        val attemptedIds = subjectAttempts.map { it.optString("paperId", "") }
+                        val unusedPapers = subjectPapers.filter { !attemptedIds.contains(it.optString("id")) }
                         val randomSet = if (unusedPapers.isNotEmpty()) unusedPapers.random() else subjectPapers.first()
                         finalStatus = "unstarted"
-                        targetPaper = randomSet.id
+                        targetPaper = randomSet.optString("id")
                     }
                 }
 
-                val firstPaper = subjectPapers.first()
-                val duration = firstPaper.getLong("durationMinutes")?.toInt() ?: 180
-                val qCount = firstPaper.getLong("questionCount")?.toInt() ?: 60
-                val scheduleStart = firstPaper.getString("scheduleStart")
-                val scheduleEnd = firstPaper.getString("scheduleEnd")
+                val duration = firstPaper.optInt("durationMinutes", 180).let { if (it > 0) it else 180 }
+                val qCount = firstPaper.optInt("questionCount", 60).let { if (it > 0) it else 60 }
+                val scheduleStart = firstPaper.optString("scheduleStart").takeIf { it.isNotBlank() }
+                val scheduleEnd = firstPaper.optString("scheduleEnd").takeIf { it.isNotBlank() }
                 val fmtStart = formatScheduleDateTime(scheduleStart)
-                val fmtEnd   = formatScheduleDateTime(scheduleEnd)
+                val fmtEnd = formatScheduleDateTime(scheduleEnd)
                 val scheduleFormatted = when {
                     fmtStart != null && fmtEnd != null -> "$fmtStart – $fmtEnd"
                     fmtStart != null -> fmtStart
                     else -> "Available Now"
                 }
 
-                val isExamStarted = subjectPapers.any { it.getBoolean("isStarted") == true }
-                val examOtp = subjectPapers.firstOrNull { !it.getString("examOtp").isNullOrEmpty() }?.getString("examOtp") ?: ""
+                val isExamStarted = subjectPapers.any { it.optBoolean("isStarted", false) }
+                val examOtp = subjectPapers.firstOrNull { it.optString("examOtp", "").isNotBlank() }?.optString("examOtp", "") ?: ""
 
                 // Refine status based on schedule time & teacher start state (only for unstarted exams)
                 if (finalStatus == "unstarted") {
@@ -515,9 +484,8 @@ fun MainScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         IconButton(
-                            onClick = { 
-                                forceRefreshPapers = true
-                                refreshTrigger++ 
+                            onClick = {
+                                refreshTrigger++
                             },
                             modifier = Modifier.size(30.dp)
                         ) {

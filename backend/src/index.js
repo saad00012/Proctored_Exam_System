@@ -67,6 +67,8 @@ const generalLimiter = rateLimit({
       '/report-violation',
       '/submit-answer',
       '/student/results',
+      '/api/student/',
+      '/api/me',
       '/heartbeat',
       '/papers',
       '/ping'

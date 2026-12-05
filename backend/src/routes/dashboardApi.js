@@ -571,4 +571,121 @@ router.delete('/api/question-bank/:id', verifyToken, async (req, res) => {
   }
 });
 
+// 0.2 Public departments list (for Registration dropdown)
+router.get('/api/departments', async (req, res) => {
+  try {
+    const dRes = await pool.query('SELECT raw_data FROM public.settings WHERE doc_id = $1 LIMIT 1', ['departments']);
+    const list = Array.isArray(dRes.rows[0]?.raw_data?.list) ? dRes.rows[0].raw_data.list : [];
+    res.json({ list });
+  } catch (err) {
+    res.status(500).json({ list: [], error: err.message });
+  }
+});
+
+// 0.3 Update current user's FCM token and/or emailVerified status
+router.post('/api/me/fcm-token', verifyToken, async (req, res) => {
+  try {
+    const { fcmToken, emailVerified } = req.body || {};
+    const patch = {};
+    if (typeof fcmToken === 'string' && fcmToken.trim()) {
+      patch.fcmToken = fcmToken.trim();
+    }
+    if (typeof emailVerified === 'boolean') {
+      patch.emailVerified = emailVerified;
+    }
+    if (Object.keys(patch).length > 0) {
+      await pool.query(
+        `UPDATE public.users
+         SET raw_data = COALESCE(raw_data, '{}'::jsonb) || $2::jsonb, updated_at = NOW()
+         WHERE uid = $1`,
+        [req.user.uid, JSON.stringify(patch)]
+      );
+      await invalidateCache(`user_profile:${req.user.uid}`);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 0.4 Student Lobby Bootstrap (replaces Firestore users, papers, exam_attempts, settings/config reads in Android MainScreen)
+router.get('/api/student/lobby', verifyToken, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const [uRes, papersList, attRes, cfgRes] = await Promise.all([
+      pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [uid]),
+      getOrSetCache('published_papers', 30, async () => {
+        const pRes = await pool.query("SELECT * FROM public.papers WHERE status = 'published'");
+        return pRes.rows.map(mapPaperRow);
+      }),
+      pool.query('SELECT * FROM public.exam_attempts WHERE student_id = $1', [uid]),
+      getOrSetCache('settings:config', 600, async () => {
+        const cRes = await pool.query('SELECT raw_data FROM public.settings WHERE doc_id = $1 LIMIT 1', ['config']);
+        return cRes.rows.length > 0 ? cRes.rows[0].raw_data : {};
+      })
+    ]);
+
+    let userObj;
+    if (uRes.rows.length > 0) {
+      userObj = mapUserRow(uRes.rows[0]);
+    } else {
+      const email = req.user.email || '';
+      const fallbackName = req.user.name && req.user.name !== 'Student'
+        ? req.user.name
+        : (email ? email.split('@')[0] : 'Student');
+      const domain = email.includes('@') ? email.split('@')[1] : '';
+      userObj = {
+        uid,
+        name: fallbackName,
+        email,
+        role: 'student',
+        department: 'Unassigned',
+        semester: 'N/A',
+        prnNumber: 'N/A',
+        collegeDomain: domain
+      };
+      await pool.query(
+        `INSERT INTO public.users (uid, name, email, role, college_domain, department, departments, semester, prn_number, raw_data, created_at, updated_at)
+         VALUES ($1, $2, $3, 'student', $4, 'Unassigned', '["Unassigned"]'::jsonb, 'N/A', 'N/A', $5, NOW(), NOW())
+         ON CONFLICT (uid) DO NOTHING`,
+        [uid, fallbackName, email, domain, JSON.stringify(userObj)]
+      );
+      await invalidateCache(`user_profile:${uid}`);
+    }
+
+    const warningThreshold = Number(cfgRes?.warningThreshold) > 0 ? Number(cfgRes.warningThreshold) : 3;
+
+    res.json({
+      user: userObj,
+      papers: papersList || [],
+      attempts: attRes.rows.map(mapAttemptRow),
+      warningThreshold
+    });
+  } catch (err) {
+    console.error('Error in /api/student/lobby:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 0.5 Student Attempt Status (used for real-time Device Admin bypass polling)
+router.get('/api/student/attempt-status', verifyToken, async (req, res) => {
+  try {
+    const paperId = String(req.query.paperId || '').trim();
+    if (!paperId) return res.status(400).json({ error: 'paperId is required' });
+    const attemptId = `${req.user.uid}_${paperId}`;
+    const aRes = await pool.query('SELECT status, raw_data FROM public.exam_attempts WHERE id = $1 LIMIT 1', [attemptId]);
+    if (aRes.rows.length === 0) {
+      return res.json({ exists: false, deviceAdminBypass: false, status: 'unstarted' });
+    }
+    const row = aRes.rows[0];
+    return res.json({
+      exists: true,
+      deviceAdminBypass: Boolean(row.raw_data?.deviceAdminBypass),
+      status: row.status || 'started'
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 module.exports = router;

@@ -59,7 +59,7 @@ class ExamNetworkService(
             conn.setRequestProperty("Authorization", "Bearer $authToken")
         }
 
-        if (method == "POST" || method == "PUT" || method == "DELETE") {
+        if (method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") {
             if (jsonBody.isNotBlank() && jsonBody != "{}") {
                 conn.doOutput = true
                 OutputStreamWriter(conn.outputStream).use { writer ->

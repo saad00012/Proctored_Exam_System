@@ -11,7 +11,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
+import edu.dnyanshree.exam.data.network.ExamNetworkService
 import kotlinx.coroutines.tasks.await
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -39,82 +39,57 @@ data class ResultItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ResultHistoryScreen(onBack: () -> Unit) {
-    val firestore = remember { FirebaseFirestore.getInstance() }
     val auth = remember { FirebaseAuth.getInstance() }
-    val studentId = auth.currentUser?.uid ?: ""
+    val currentUser = auth.currentUser
+    val studentId = currentUser?.uid ?: ""
+    val networkService = remember { ExamNetworkService() }
 
     var results by remember { mutableStateOf<List<ResultItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
 
     LaunchedEffect(studentId) {
-        if (studentId.isEmpty()) {
+        if (studentId.isEmpty() || currentUser == null) {
             loading = false
             return@LaunchedEffect
         }
         try {
-            val attemptsSnapshot = firestore.collection("exam_attempts")
-                .whereEqualTo("studentId", studentId)
-                .whereEqualTo("status", "submitted")
-                .get()
-                .await()
+            val token = currentUser.getIdToken(false).await()?.token ?: ""
+            if (token.isNotEmpty()) {
+                val resp = networkService.makeApiRequest("/student/results", "GET", "", token)
+                val arr = resp.optJSONArray("results")
+                val fetchedResults = mutableListOf<ResultItem>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val paperId = obj.optString("paperId", "")
+                        val submittedAt = obj.optString("submittedAt", "")
+                        val score = if (obj.has("score") && !obj.isNull("score")) obj.optDouble("score") else null
+                        val totalMarks = if (obj.has("totalMarks") && !obj.isNull("totalMarks")) obj.optDouble("totalMarks") else null
+                        val totalQuestions = if (obj.has("totalQuestions") && !obj.isNull("totalQuestions")) obj.optLong("totalQuestions") else null
+                        val passingPercentage = obj.optDouble("passingPercentage", 40.0)
+                        val warnings = obj.optLong("warnings", 0L)
+                        val elapsedTime = obj.optLong("elapsedTime", 0L)
 
-            val fetchedResults = mutableListOf<ResultItem>()
-            for (doc in attemptsSnapshot.documents) {
-                val paperId = doc.getString("paperId") ?: continue
-                val score = doc.getDouble("score") ?: doc.getLong("score")?.toDouble()
-                val totalMarks = doc.getDouble("totalMarks") ?: doc.getLong("totalMarks")?.toDouble()
-                val totalQuestions = doc.getLong("totalQuestions")
-                val attemptPassPct = doc.getDouble("passingPercentage") ?: doc.getLong("passingPercentage")?.toDouble()
-                val submittedAt = doc.getString("submittedAt") ?: ""
-                val warnings = doc.getLong("warnings") ?: 0L
-                val elapsedTime = doc.getLong("elapsedTime") ?: 0L
-
-                val paperDoc = try {
-                    firestore.collection("papers").document(paperId).get().await()
-                } catch (e: Exception) { null }
-
-                if (paperDoc != null && paperDoc.exists()) {
-                    val paperTitle = paperDoc.getString("title") ?: "Unknown Title"
-                    val subject = paperDoc.getString("subject") ?: "Unknown Subject"
-                    val department = paperDoc.getString("department") ?: ""
-                    val semester = paperDoc.getString("semester") ?: ""
-                    val paperPassPct = paperDoc.getDouble("passingPercentage") ?: paperDoc.getLong("passingPercentage")?.toDouble() ?: 40.0
-                    val finalPassPct = attemptPassPct ?: paperPassPct
-
-                    val examId = paperDoc.getString("examId") ?: ""
-                    var examName = ""
-                    if (examId.isNotEmpty()) {
-                        try {
-                            val examDoc = firestore.collection("exams").document(examId).get().await()
-                            if (examDoc.exists()) {
-                                examName = examDoc.getString("name") ?: ""
-                            }
-                        } catch (_: Exception) {}
-                    }
-
-                    // Display exam name if available, otherwise fallback to paper title
-                    val displayTitle = if (examName.isNotBlank()) examName else paperTitle
-
-                    fetchedResults.add(
-                        ResultItem(
-                            attemptId = doc.id,
-                            title = displayTitle,
-                            subject = subject,
-                            department = department,
-                            semester = semester,
-                            score = score,
-                            totalMarks = totalMarks ?: totalQuestions?.toDouble(),
-                            totalQuestions = totalQuestions,
-                            passingPercentage = finalPassPct,
-                            submittedAt = submittedAt,
-                            warnings = warnings,
-                            elapsedTime = elapsedTime
+                        fetchedResults.add(
+                            ResultItem(
+                                attemptId = "${studentId}_${paperId}_$i",
+                                title = obj.optString("paperTitle", "Unknown Paper"),
+                                subject = obj.optString("subject", "Unknown Subject"),
+                                department = obj.optString("department", ""),
+                                semester = obj.optString("semester", ""),
+                                score = score,
+                                totalMarks = totalMarks ?: totalQuestions?.toDouble(),
+                                totalQuestions = totalQuestions,
+                                passingPercentage = passingPercentage,
+                                submittedAt = submittedAt,
+                                warnings = warnings,
+                                elapsedTime = elapsedTime
+                            )
                         )
-                    )
+                    }
                 }
+                results = fetchedResults.sortedByDescending { it.submittedAt }
             }
-            // Sort by submittedAt descending
-            results = fetchedResults.sortedByDescending { it.submittedAt }
         } catch (e: Exception) {
             e.printStackTrace()
         } finally {

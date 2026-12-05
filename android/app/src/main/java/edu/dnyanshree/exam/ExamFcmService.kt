@@ -7,9 +7,13 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import edu.dnyanshree.exam.data.network.ExamNetworkService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class ExamFcmService : FirebaseMessagingService() {
 
@@ -19,12 +23,18 @@ class ExamFcmService : FirebaseMessagingService() {
     }
 
     private fun saveFcmToken(token: String) {
-        val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
-        FirebaseFirestore.getInstance()
-            .collection("users")
-            .document(uid)
-            .update("fcmToken", token)
-            .addOnFailureListener { /* silent */ }
+        val user = FirebaseAuth.getInstance().currentUser ?: return
+        user.getIdToken(false).addOnSuccessListener { result ->
+            val authToken = result?.token ?: return@addOnSuccessListener
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val body = JSONObject().apply { put("fcmToken", token) }.toString()
+                    ExamNetworkService().makeApiRequest("/api/me/fcm-token", "POST", body, authToken)
+                } catch (_: Exception) {
+                    /* silent */
+                }
+            }
+        }
     }
 
     override fun onMessageReceived(message: RemoteMessage) {

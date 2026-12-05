@@ -18,13 +18,13 @@ android {
 
     buildTypes {
         debug {
-            buildConfigField("String", "API_BASE_URL", "\"https://proctored-exam-system-3z35.onrender.com\"")
+            buildConfigField("String", "API_BASE_URL", "\"https://api-vps.dnyanshree.edu.in\"")
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            buildConfigField("String", "API_BASE_URL", "\"https://proctored-exam-system-3z35.onrender.com\"")
+            buildConfigField("String", "API_BASE_URL", "\"https://api-vps.dnyanshree.edu.in\"")
         }
     }
     compileOptions {
@@ -97,6 +97,5 @@ dependencies {
   implementation(platform(libs.firebase.bom))
   implementation(libs.firebase.analytics)
   implementation(libs.firebase.auth)
-  implementation(libs.firebase.firestore)
   implementation(libs.firebase.messaging)
 }
