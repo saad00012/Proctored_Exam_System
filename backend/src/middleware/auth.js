@@ -1,6 +1,6 @@
-const { admin, db } = require('../firebase');
-const { getOrSetCache, invalidateCache } = require('../redis');
-const { recordBackendOp } = require('./telemetry');
+const { admin } = require('../firebase');
+const { pool, mapUserRow } = require('../pgDb');
+const { getOrSetCache } = require('../redis');
 
 // Helper to check if a user has Admin/SuperAdmin privileges ONLY
 const isAdmin = (user) => {
@@ -40,7 +40,7 @@ const isTeacherOrAdmin = (user) => {
 
 const isAdminOrTeacher = isTeacherOrAdmin;
 
-// Helper middleware for Firebase ID token verification with server-side domain verification
+// Helper middleware for Firebase ID token verification with PostgreSQL + Valkey domain & user resolution
 const verifyToken = async (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -49,9 +49,9 @@ const verifyToken = async (req, res, next) => {
 
   const token = authHeader.split('Bearer ')[1];
 
-  if (!admin || !db) {
-    console.error('❌ Firebase not initialized. Cannot verify token.');
-    return res.status(500).json({ error: 'Internal Server Error: Database not connected.' });
+  if (!admin || !pool) {
+    console.error('❌ Auth or PostgreSQL not initialized.');
+    return res.status(500).json({ error: 'Internal Server Error: Auth or Database not connected.' });
   }
 
   try {
@@ -61,27 +61,30 @@ const verifyToken = async (req, res, next) => {
       return res.status(400).json({ error: 'Forbidden: Firebase token does not contain an email address.' });
     }
 
-    const domain = email.substring(email.lastIndexOf('@') + 1);
-    
-    // Server-side Domain Whitelist re-validation (Cached for 1 hour to save 1 read per request)
+    const domain = email.substring(email.lastIndexOf('@') + 1).toLowerCase();
+
+    // Domain whitelist check (cached 1h in Valkey/memory)
     const domainData = await getOrSetCache(`allowed_domain:${domain}`, 3600, async () => {
-      const domainDoc = await db.collection('allowed_domains').doc(domain).get();
-      recordBackendOp(req, 'read', 'allowed_domains', 1).catch(() => {});
-      return domainDoc.exists ? domainDoc.data() : { isActive: false };
+      const domRes = await pool.query(
+        'SELECT is_active, raw_data FROM public.allowed_domains WHERE LOWER(domain) = $1 LIMIT 1',
+        [domain]
+      );
+      if (domRes.rows.length > 0) {
+        return { isActive: domRes.rows[0].is_active !== false };
+      }
+      return { isActive: false };
     });
 
     if (!domainData || !domainData.isActive) {
       return res.status(403).json({ error: `Forbidden: Email domain @${domain} is not whitelisted or is inactive.` });
     }
 
-    // Attach decoded user info
     req.user = decodedToken;
-    
-    // Fetch role & details from Firestore user profile (Cached for 5 minutes to avoid reads on every heartbeat/poll)
+
+    // Fetch role & details from PostgreSQL user profile (cached 5m in Valkey/memory)
     const data = await getOrSetCache(`user_profile:${decodedToken.uid}`, 300, async () => {
-      const userDoc = await db.collection('users').doc(decodedToken.uid).get();
-      recordBackendOp(req, 'read', 'users', 1).catch(() => {});
-      return userDoc.exists ? userDoc.data() : null;
+      const uRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [decodedToken.uid]);
+      return uRes.rows.length > 0 ? mapUserRow(uRes.rows[0]) : null;
     });
 
     if (data) {
@@ -89,32 +92,28 @@ const verifyToken = async (req, res, next) => {
         return res.status(403).json({ error: 'Forbidden: Your account has been suspended by the administrator. Contact your exam coordinator.' });
       }
       const rawRole = (data.role || '').toLowerCase();
-      req.user.role = (rawRole === 'teacher' || rawRole === 'admin' || rawRole === 'superadmin' || rawRole === 'faculty') 
-        ? rawRole 
+      req.user.role = (rawRole === 'teacher' || rawRole === 'admin' || rawRole === 'superadmin' || rawRole === 'faculty')
+        ? rawRole
         : (data.role || 'student');
       req.user.name = data.name || decodedToken.name || (email ? email.split('@')[0] : 'User');
       req.user.department = data.department || 'Unassigned';
       req.user.semester = data.semester || 'N/A';
       req.user.prnNumber = data.prnNumber || 'N/A';
 
-      // Auto-sync email verification status from token if updated
       if (decodedToken.email_verified && !data.emailVerified) {
-        db.collection('users').doc(decodedToken.uid).update({ emailVerified: true }).catch(() => {});
+        pool.query('UPDATE public.users SET email_verified = true, updated_at = NOW() WHERE uid = $1', [decodedToken.uid]).catch(() => {});
       }
     } else {
-      // Auto-heal: If user doc is missing in Firestore, resolve from Firebase Auth
+      // Auto-heal: create user profile in PostgreSQL from Firebase Auth token
       let resolvedName = decodedToken.name || (email ? email.split('@')[0] : 'User');
       try {
         const authRecord = await admin.auth().getUser(decodedToken.uid);
-        if (authRecord.displayName) {
-          resolvedName = authRecord.displayName;
-        }
-      } catch (e) {
-        // fallback
-      }
+        if (authRecord.displayName) resolvedName = authRecord.displayName;
+      } catch (_) {}
 
-      const isSuperAdminEmail = email.toLowerCase() === 'school@dnyanshree.edu.in' || email.toLowerCase() === 'admin@dnyanshree.edu.in' || email.toLowerCase() === 'yash.chiplunkar@dnyanshree.edu.in';
-      const isTeacherEmail = isSuperAdminEmail || email.toLowerCase().startsWith('admin') || email.toLowerCase().startsWith('teacher') || email.toLowerCase().includes('admin');
+      const emailLow = email.toLowerCase();
+      const isSuperAdminEmail = emailLow === 'school@dnyanshree.edu.in' || emailLow === 'admin@dnyanshree.edu.in' || emailLow === 'yash.chiplunkar@dnyanshree.edu.in';
+      const isTeacherEmail = isSuperAdminEmail || emailLow.startsWith('admin') || emailLow.startsWith('teacher') || emailLow.includes('admin');
       const defaultRole = isSuperAdminEmail ? 'superadmin' : (isTeacherEmail ? 'teacher' : 'student');
 
       req.user.role = defaultRole;
@@ -123,11 +122,10 @@ const verifyToken = async (req, res, next) => {
       req.user.semester = 'N/A';
       req.user.prnNumber = 'N/A';
 
-      // Heal user doc in Firestore in background using merge to protect concurrent writes
-      db.collection('users').doc(decodedToken.uid).set({
+      const newProfile = {
         uid: decodedToken.uid,
         name: resolvedName,
-        email: email,
+        email,
         role: defaultRole,
         department: 'Unassigned',
         semester: 'N/A',
@@ -135,10 +133,17 @@ const verifyToken = async (req, res, next) => {
         collegeDomain: domain,
         emailVerified: !!decodedToken.email_verified,
         createdAt: new Date().toISOString()
-      }, { merge: true }).catch(err => console.warn('Could not auto-heal user doc in Firestore:', err.message));
+      };
+
+      pool.query(
+        `INSERT INTO public.users (uid, name, email, role, department, departments, semester, prn_number, college_domain, email_verified, raw_data, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'Unassigned', '["Unassigned"]'::jsonb, 'N/A', 'N/A', $5, $6, $7, NOW(), NOW())
+         ON CONFLICT (uid) DO NOTHING`,
+        [decodedToken.uid, resolvedName, email, defaultRole, domain, !!decodedToken.email_verified, JSON.stringify(newProfile)]
+      ).catch(err => console.warn('Could not auto-heal user in PostgreSQL:', err.message));
     }
 
-    // Role-based System Maintenance Gate: If maintenance is ON, only Admins proceed
+    // Role-based System Maintenance Gate
     const { getMaintenanceConfig } = require('./maintenance');
     const maintenance = await getMaintenanceConfig();
     if (maintenance && maintenance.enabled && !isAdmin(req.user)) {
@@ -155,38 +160,14 @@ const verifyToken = async (req, res, next) => {
 
     next();
   } catch (error) {
-    const msg = String(error?.message || '');
-    const isQuotaOrDbError =
-      error?.code === 8 ||
-      error?.code === 7 ||
-      error?.code === 14 ||
-      msg.includes('RESOURCE_EXHAUSTED') ||
-      msg.includes('Quota exceeded') ||
-      msg.includes('PERMISSION_DENIED') ||
-      msg.includes('UNAVAILABLE') ||
-      msg.includes('DEADLINE_EXCEEDED');
-
-    if (isQuotaOrDbError) {
-      console.error('❌ Firestore service unavailable during auth check:', msg);
-      return res.status(503).json({
-        error: 'Firebase Firestore quota exceeded or billing restricted. Please check Firebase Usage & Billing.'
-      });
-    }
-
-    console.error('❌ Token verification failed:', msg);
+    console.error('❌ Token verification failed:', error.message);
     return res.status(403).json({ error: 'Forbidden: Invalid token.' });
   }
 };
 
-// Async route wrapper utility to prevent uncaught exceptions
-const asyncHandler = (fn) => (req, res, next) => {
-  Promise.resolve(fn(req, res, next)).catch(next);
-};
-
 module.exports = {
+  verifyToken,
   isAdmin,
   isTeacherOrAdmin,
-  isAdminOrTeacher,
-  verifyToken,
-  asyncHandler
+  isAdminOrTeacher
 };

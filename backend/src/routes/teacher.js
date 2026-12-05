@@ -1,8 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const { db } = require('../firebase');
+const crypto = require('crypto');
+const { pool, mapAttemptRow, mapPaperRow } = require('../pgDb');
 const { verifyToken, isAdminOrTeacher } = require('../middleware/auth');
-const { recordBackendOp } = require('../middleware/telemetry');
+const { publishLiveEvent } = require('../redis');
 
 // 1. Teacher: Override blocked student session
 router.post('/override', verifyToken, async (req, res) => {
@@ -11,32 +12,28 @@ router.post('/override', verifyToken, async (req, res) => {
     return res.status(400).json({ error: 'Student ID is required.' });
   }
 
-  // Ensure user is teacher/admin
   if (!isAdminOrTeacher(req.user)) {
     return res.status(403).json({ error: 'Only teachers or admins can grant exam overrides.' });
   }
 
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-
     const targetAttemptId = paperId ? `${studentId}_${paperId}` : null;
     let attempt = null;
     let actualPaperId = paperId;
 
     if (targetAttemptId) {
-      const attemptDoc = await db.collection('exam_attempts').doc(targetAttemptId).get();
-      if (attemptDoc.exists) attempt = attemptDoc.data();
+      const attRes = await pool.query('SELECT * FROM public.exam_attempts WHERE id = $1 LIMIT 1', [targetAttemptId]);
+      if (attRes.rows.length > 0) attempt = mapAttemptRow(attRes.rows[0]);
     }
 
-    // If target attempt wasn't found by exact paperId, find any overrideable attempt for that student
     if (!attempt) {
-      const snap = await db.collection('exam_attempts').where('studentId', '==', studentId).get();
-      if (!snap.empty) {
-        const foundDoc = snap.docs.find(d => d.data().status === 'blocked_pending_review' || d.data().status === 'exited_on_violation');
-        if (foundDoc) {
-          attempt = foundDoc.data();
-          actualPaperId = attempt.paperId;
-        }
+      const snapRes = await pool.query(
+        "SELECT * FROM public.exam_attempts WHERE student_id = $1 AND status IN ('blocked_pending_review', 'exited_on_violation') LIMIT 1",
+        [studentId]
+      );
+      if (snapRes.rows.length > 0) {
+        attempt = mapAttemptRow(snapRes.rows[0]);
+        actualPaperId = attempt.paperId;
       }
     }
 
@@ -53,26 +50,34 @@ router.post('/override', verifyToken, async (req, res) => {
     }
 
     const keyId = `${attempt.studentId}_${actualPaperId}`;
-    const overrideSeconds = overrideMinutes ? parseInt(overrideMinutes) * 60 : null;
+    const overrideSeconds = overrideMinutes ? parseInt(overrideMinutes, 10) * 60 : null;
 
-    const updatedData = {
-      ...attempt,
-      status: 'exited_on_violation',
-      ...(overrideSeconds ? { overrideTimeSeconds: overrideSeconds } : {})
-    };
+    await pool.query(
+      `UPDATE public.exam_attempts
+       SET status = 'exited_on_violation',
+           override_time_seconds = COALESCE($2, override_time_seconds),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [keyId, overrideSeconds]
+    );
 
-    await db.collection('exam_attempts').doc(keyId).set(updatedData);
-    await db.collection('audit_logs').add({
+    const logId = crypto.randomUUID();
+    const logRaw = {
       action: 'grant_override',
       teacherId: req.user.uid,
       teacherName: req.user.name || 'Teacher',
       studentId: attempt.studentId,
       paperId: actualPaperId,
-      ...(overrideMinutes ? { overrideMinutes: parseInt(overrideMinutes) } : {}),
+      ...(overrideMinutes ? { overrideMinutes: parseInt(overrideMinutes, 10) } : {}),
       timestamp: new Date().toISOString()
-    });
-    recordBackendOp(req, 'write', 'exam_attempts', 1).catch(() => {});
-    recordBackendOp(req, 'write', 'audit_logs', 1).catch(() => {});
+    };
+    await pool.query(
+      `INSERT INTO public.audit_logs (id, action, teacher_id, teacher_name, student_id, details, timestamp, raw_data)
+       VALUES ($1, 'grant_override', $2, $3, $4, $5, NOW(), $6)`,
+      [logId, req.user.uid, req.user.name || 'Teacher', attempt.studentId, `Paper: ${actualPaperId}`, JSON.stringify(logRaw)]
+    );
+
+    publishLiveEvent('attempt_update', { attemptId: keyId, studentId: attempt.studentId, paperId: actualPaperId, status: 'exited_on_violation' }).catch(() => {});
 
     res.json({
       message: 'Access granted successfully',
@@ -85,6 +90,58 @@ router.post('/override', verifyToken, async (req, res) => {
   }
 });
 
+// 1.5. Teacher: Resume current paper directly (replaces direct Firestore update in LiveMonitor)
+router.post('/resume-attempt', verifyToken, async (req, res) => {
+  const { attemptId, studentId } = req.body;
+  if (!isAdminOrTeacher(req.user)) {
+    return res.status(403).json({ error: 'Only teachers or admins can resume attempts.' });
+  }
+  try {
+    if (attemptId) {
+      await pool.query(
+        `UPDATE public.exam_attempts
+         SET status = 'started', warnings = 0, updated_at = NOW(),
+             raw_data = COALESCE(raw_data, '{}'::jsonb) || $2::jsonb
+         WHERE id = $1`,
+        [attemptId, JSON.stringify({ status: 'started', warnings: 0, lastUnblockedAt: new Date().toISOString() })]
+      );
+    }
+    if (studentId) {
+      await pool.query(
+        `UPDATE public.users
+         SET unusual_activity = false, security_locked = false, is_blocked = false, login_attempts = 0, updated_at = NOW()
+         WHERE uid = $1`,
+        [studentId]
+      );
+    }
+    publishLiveEvent('attempt_update', { attemptId, studentId, status: 'started' }).catch(() => {});
+    res.json({ success: true, message: 'Student unlocked on current exam.' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 1.6. Teacher: Toggle Device Admin Bypass
+router.post('/device-admin-bypass', verifyToken, async (req, res) => {
+  const { attemptId, bypass } = req.body;
+  if (!isAdminOrTeacher(req.user)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  try {
+    await pool.query(
+      `UPDATE public.exam_attempts
+       SET device_admin_bypass = $2, updated_at = NOW(),
+           raw_data = COALESCE(raw_data, '{}'::jsonb) || $3::jsonb
+       WHERE id = $1`,
+      [attemptId, Boolean(bypass), JSON.stringify({ deviceAdminBypass: Boolean(bypass), deviceAdminBypassedAt: bypass ? new Date().toISOString() : null })]
+    );
+    publishLiveEvent('attempt_update', { attemptId, deviceAdminBypass: Boolean(bypass) }).catch(() => {});
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // 2. Teacher: Deny blocked student session (Confirm Malpractice)
 router.post('/deny', verifyToken, async (req, res) => {
   const { studentId, paperId } = req.body;
@@ -92,7 +149,6 @@ router.post('/deny', verifyToken, async (req, res) => {
     return res.status(400).json({ error: 'Student ID and Paper ID are required.' });
   }
 
-  // Ensure user is teacher/admin
   if (!isAdminOrTeacher(req.user)) {
     return res.status(403).json({ error: 'Only teachers or admins can deny exam overrides.' });
   }
@@ -100,114 +156,89 @@ router.post('/deny', verifyToken, async (req, res) => {
   const attemptId = `${studentId}_${paperId}`;
 
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
+    await pool.query(
+      "UPDATE public.exam_attempts SET status = 'malpractice_failed', updated_at = NOW() WHERE id = $1",
+      [attemptId]
+    );
 
-    await db.collection('exam_attempts').doc(attemptId).update({
-      status: 'malpractice_failed'
-    });
-
-    // Audit log
-    await db.collection('audit_logs').add({
+    const logId = crypto.randomUUID();
+    const logRaw = {
       action: 'deny_override_malpractice',
       teacherId: req.user.uid,
       teacherName: req.user.name || 'Teacher',
       studentId,
       paperId,
       timestamp: new Date().toISOString()
-    });
-    recordBackendOp(req, 'write', 'exam_attempts', 1).catch(() => {});
-    recordBackendOp(req, 'write', 'audit_logs', 1).catch(() => {});
+    };
+    await pool.query(
+      `INSERT INTO public.audit_logs (id, action, teacher_id, teacher_name, student_id, details, timestamp, raw_data)
+       VALUES ($1, 'deny_override_malpractice', $2, $3, $4, $5, NOW(), $6)`,
+      [logId, req.user.uid, req.user.name || 'Teacher', studentId, `Paper: ${paperId}`, JSON.stringify(logRaw)]
+    );
 
-    res.json({
-      message: 'Override denied, malpractice confirmed.'
-    });
+    publishLiveEvent('attempt_update', { attemptId, studentId, paperId, status: 'malpractice_failed' }).catch(() => {});
+
+    res.json({ message: 'Override denied, malpractice confirmed.' });
   } catch (error) {
     console.error('Error in /teacher/deny:', error);
     res.status(500).json({ error: 'Failed to deny override: ' + error.message });
   }
 });
 
-// 3. Teacher: Clear student attempts & violations for a specific subject (logs cleanup)
+// 3. Teacher: Clear student attempts & violations for a specific subject
 router.post('/clear-student-attempts', verifyToken, async (req, res) => {
   const { studentId, paperId } = req.body;
   if (!studentId || !paperId) {
     return res.status(400).json({ error: 'Student ID and Paper ID are required.' });
   }
 
-  // Ensure user is teacher/admin
   if (!isAdminOrTeacher(req.user)) {
     return res.status(403).json({ error: 'Only teachers or admins can clear student attempts.' });
   }
 
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-
-    const paperDoc = await db.collection('papers').doc(paperId).get();
-    if (!paperDoc.exists) {
+    const pRes = await pool.query('SELECT * FROM public.papers WHERE id = $1 LIMIT 1', [paperId]);
+    if (pRes.rows.length === 0) {
       return res.status(404).json({ error: 'Paper not found.' });
     }
-    const paperSubject = paperDoc.data().subject || paperDoc.data().title || '';
+    const paper = mapPaperRow(pRes.rows[0]);
+    const paperSubject = paper.subject || paper.title || '';
 
-    // Find all papers in this subject pool
-    const papersSnap = await db.collection('papers')
-      .where('subject', '==', paperSubject)
-      .get();
-    const paperIds = papersSnap.docs.map(doc => doc.id);
-    if (!paperIds.includes(paperId)) {
-      paperIds.push(paperId);
-    }
+    const poolPapersRes = await pool.query('SELECT id FROM public.papers WHERE subject = $1', [paperSubject]);
+    const paperIds = poolPapersRes.rows.map(r => r.id);
+    if (!paperIds.includes(paperId)) paperIds.push(paperId);
 
-    let deletedAttemptsCount = 0;
-    let deletedViolationsCount = 0;
+    const delAtt = await pool.query(
+      'DELETE FROM public.exam_attempts WHERE student_id = $1 AND paper_id = ANY($2::text[])',
+      [studentId, paperIds]
+    );
+    const delVio = await pool.query(
+      'DELETE FROM public.violations WHERE student_id = $1 AND paper_id = ANY($2::text[])',
+      [studentId, paperIds]
+    );
 
-    // Delete exam attempts
-    const batch = db.batch();
-    const attemptsSnap = await db.collection('exam_attempts')
-      .where('studentId', '==', studentId)
-      .get();
-    
-    let attemptsBatchCount = 0;
-    attemptsSnap.forEach(doc => {
-      const attempt = doc.data();
-      if (paperIds.includes(attempt.paperId)) {
-        batch.delete(doc.ref);
-        attemptsBatchCount++;
-        deletedAttemptsCount++;
-      }
-    });
-
-    // Delete violations
-    const violationsSnap = await db.collection('violations')
-      .where('studentId', '==', studentId)
-      .get();
-    
-    violationsSnap.forEach(doc => {
-      const violation = doc.data();
-      if (paperIds.includes(violation.paperId)) {
-        batch.delete(doc.ref);
-        deletedViolationsCount++;
-      }
-    });
-
-    if (attemptsBatchCount > 0 || deletedViolationsCount > 0) {
-      await batch.commit();
-    }
-
-    // Log to audit log
-    await db.collection('audit_logs').add({
+    const logId = crypto.randomUUID();
+    const logRaw = {
       action: 'clear_student_logs',
       teacherId: req.user.uid,
       teacherName: req.user.name || 'Teacher',
       studentId,
       subject: paperSubject,
       timestamp: new Date().toISOString()
-    });
+    };
+    await pool.query(
+      `INSERT INTO public.audit_logs (id, action, teacher_id, teacher_name, student_id, subject, timestamp, raw_data)
+       VALUES ($1, 'clear_student_logs', $2, $3, $4, $5, NOW(), $6)`,
+      [logId, req.user.uid, req.user.name || 'Teacher', studentId, paperSubject, JSON.stringify(logRaw)]
+    );
+
+    publishLiveEvent('attempt_cleared', { studentId, paperId }).catch(() => {});
 
     res.json({
       success: true,
       message: `Cleared attempts and violations successfully for subject "${paperSubject}".`,
-      deletedAttempts: deletedAttemptsCount,
-      deletedViolations: deletedViolationsCount
+      deletedAttempts: delAtt.rowCount || 0,
+      deletedViolations: delVio.rowCount || 0
     });
   } catch (error) {
     console.error('Error in /teacher/clear-student-attempts:', error);
@@ -215,18 +246,21 @@ router.post('/clear-student-attempts', verifyToken, async (req, res) => {
   }
 });
 
-// 4. Teacher: Get Live Monitoring details
+// 4. Teacher: Get Live Monitoring details (24-hour window by default, or all active)
 router.get('/live-monitor', verifyToken, async (req, res) => {
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-    const activeSessions = [];
-    const activeSnapshot = await db.collection('exam_attempts').get();
-    activeSnapshot.forEach(doc => {
-      activeSessions.push({ id: doc.id, ...doc.data() });
-    });
+    if (!isAdminOrTeacher(req.user)) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    const hours = parseInt(req.query.hours, 10) || 24;
+    const cutoff = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+    const attRes = await pool.query(
+      'SELECT * FROM public.exam_attempts WHERE started_at >= $1 OR updated_at >= $1 ORDER BY updated_at DESC',
+      [cutoff]
+    );
     res.json({
       message: 'Live monitor list',
-      activeSessions
+      activeSessions: attRes.rows.map(mapAttemptRow)
     });
   } catch (error) {
     res.status(500).json({ error: error.message });

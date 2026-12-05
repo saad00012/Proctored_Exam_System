@@ -1,50 +1,9 @@
 const express = require('express');
 const router = express.Router();
-const { db } = require('../firebase');
+const { admin } = require('../firebase');
+const { pool, mapPaperRow, mapExamRow } = require('../pgDb');
 const { verifyToken } = require('../middleware/auth');
-const { getOrSetCache, invalidateCache } = require('../redis');
-const { recordBackendOp } = require('../middleware/telemetry');
-
-// Endpoint to list all published papers
-router.get('/papers', verifyToken, async (req, res) => {
-  try {
-    let papersList = [];
-    if (db) {
-      const rawPublishedPapers = await getOrSetCache('published_papers', 30, async () => {
-        const snap = await db.collection('papers').where('status', '==', 'published').get();
-        recordBackendOp(req, 'read', 'papers', snap.size || 1).catch(() => {});
-        const list = [];
-        snap.forEach(d => list.push({ id: d.id, ...d.data() }));
-        return list;
-      }) || [];
-
-      rawPublishedPapers.forEach(paper => {
-        const data = paper;
-        if (req.user.role === 'student') {
-          const studentDept = req.user.department || '';
-          const paperDepts = Array.isArray(data.departments) && data.departments.length > 0
-            ? data.departments
-            : (data.department ? [data.department] : ['All']);
-
-          const deptMatches = studentDept === 'All' ||
-                              data.department === 'All' ||
-                              paperDepts.includes('All') ||
-                              paperDepts.some(d => d.trim().toLowerCase() === studentDept.trim().toLowerCase()) ||
-                              (data.department && data.department.trim().toLowerCase() === studentDept.trim().toLowerCase());
-          if (!deptMatches) return;
-        } else if (req.user.role === 'teacher') {
-          if (req.user.department && req.user.department !== 'All') {
-            const teacherDept = req.user.department;
-            const paperDepts = Array.isArray(data.departments) && data.departments.length > 0
-              ? data.departments
-              : (data.department ? [data.department] : ['All']);
-            const matches = data.department === teacherDept || paperDepts.includes(teacherDept) || data.createdById === req.user.uid;
-            if (!matches) return;
-          }
-        }
-        papersList.push(data);
-      });
-    }
+const { getOrSetCache, invalidateCache, publishLiveEvent } = require('../redis');
 
 const parseScheduleDate = (dateStr) => {
   if (!dateStr) return null;
@@ -52,13 +11,47 @@ const parseScheduleDate = (dateStr) => {
   if (!str.includes('Z') && !str.includes('+') && !str.match(/-\d\d:\d\d$/) && !str.includes('GMT')) {
     str = str.replace(' ', 'T');
     if (str.length === 16) str += ':00';
-    str += '+05:30'; // Default to Indian Standard Time (IST)
+    str += '+05:30';
   }
   const d = new Date(str);
   return isNaN(d.getTime()) ? null : d;
 };
 
-    // Schedule Window, Visibility & Semester Filter: students only see papers that are published, visible, and within their time window and semester
+// Endpoint to list all published papers
+router.get('/papers', verifyToken, async (req, res) => {
+  try {
+    const rawPublishedPapers = await getOrSetCache('published_papers', 30, async () => {
+      const pRes = await pool.query("SELECT * FROM public.papers WHERE status = 'published'");
+      return pRes.rows.map(mapPaperRow);
+    }) || [];
+
+    let papersList = [];
+    rawPublishedPapers.forEach(data => {
+      if (req.user.role === 'student') {
+        const studentDept = req.user.department || '';
+        const paperDepts = Array.isArray(data.departments) && data.departments.length > 0
+          ? data.departments
+          : (data.department ? [data.department] : ['All']);
+
+        const deptMatches = studentDept === 'All' ||
+                            data.department === 'All' ||
+                            paperDepts.includes('All') ||
+                            paperDepts.some(d => d.trim().toLowerCase() === studentDept.trim().toLowerCase()) ||
+                            (data.department && data.department.trim().toLowerCase() === studentDept.trim().toLowerCase());
+        if (!deptMatches) return;
+      } else if (req.user.role === 'teacher') {
+        if (req.user.department && req.user.department !== 'All') {
+          const teacherDept = req.user.department;
+          const paperDepts = Array.isArray(data.departments) && data.departments.length > 0
+            ? data.departments
+            : (data.department ? [data.department] : ['All']);
+          const matches = data.department === teacherDept || paperDepts.includes(teacherDept) || data.createdById === req.user.uid;
+          if (!matches) return;
+        }
+      }
+      papersList.push(data);
+    });
+
     if (req.user.role === 'student') {
       const now = new Date();
       papersList = papersList.filter(paper => {
@@ -91,91 +84,81 @@ router.patch('/papers/:id/start', verifyToken, async (req, res) => {
 
     const paperId = req.params.id;
     const { isExam, otp } = req.body;
-    
-    let docRef, docData;
+    const sessionStartedAt = new Date().toISOString();
+
+    let docData = null;
+
     if (isExam) {
-      docRef = db.collection('exams').doc(paperId);
-      const docSnap = await docRef.get();
-      if (!docSnap.exists) return res.status(404).json({ error: 'Exam not found' });
-      docData = docSnap.data();
-      
-      await docRef.update({
-        isStarted: true,
-        examOtp: otp,
-        sessionStartedAt: new Date().toISOString(),
-        status: 'published',
-        isVisible: true,
-        isHidden: false
-      });
-      
-      // Update all papers in this exam
-      const papersSnap = await db.collection('papers').where('examId', '==', paperId).get();
-      const batch = db.batch();
-      papersSnap.forEach(p => {
-        batch.update(p.ref, {
-          isStarted: true,
-          examOtp: otp,
-          sessionStartedAt: new Date().toISOString(),
-          status: 'published',
-          isVisible: true,
-          isHidden: false
-        });
-      });
-      await batch.commit();
+      const exRes = await pool.query('SELECT * FROM public.exams WHERE id = $1 LIMIT 1', [paperId]);
+      if (exRes.rows.length === 0) return res.status(404).json({ error: 'Exam not found' });
+      docData = mapExamRow(exRes.rows[0]);
+
+      await pool.query(
+        `UPDATE public.exams
+         SET is_started = true, exam_otp = $2, status = 'published', is_visible = true, is_hidden = false,
+             raw_data = COALESCE(raw_data, '{}'::jsonb) || $3::jsonb, updated_at = NOW()
+         WHERE id = $1`,
+        [paperId, otp, JSON.stringify({ isStarted: true, examOtp: otp, sessionStartedAt, status: 'published', isVisible: true, isHidden: false })]
+      );
+
+      await pool.query(
+        `UPDATE public.papers
+         SET is_started = true, exam_otp = $2, status = 'published', is_visible = true, is_hidden = false,
+             raw_data = COALESCE(raw_data, '{}'::jsonb) || $3::jsonb, updated_at = NOW()
+         WHERE exam_id = $1`,
+        [paperId, otp, JSON.stringify({ isStarted: true, examOtp: otp, sessionStartedAt, status: 'published', isVisible: true, isHidden: false })]
+      );
     } else {
-      docRef = db.collection('papers').doc(paperId);
-      const docSnap = await docRef.get();
-      if (!docSnap.exists) return res.status(404).json({ error: 'Paper not found' });
-      docData = docSnap.data();
-      
-      await docRef.update({
-        isStarted: true,
-        examOtp: otp,
-        sessionStartedAt: new Date().toISOString(),
-        status: 'published',
-        isVisible: true,
-        isHidden: false
-      });
+      const pRes = await pool.query('SELECT * FROM public.papers WHERE id = $1 LIMIT 1', [paperId]);
+      if (pRes.rows.length === 0) return res.status(404).json({ error: 'Paper not found' });
+      docData = mapPaperRow(pRes.rows[0]);
+
+      await pool.query(
+        `UPDATE public.papers
+         SET is_started = true, exam_otp = $2, status = 'published', is_visible = true, is_hidden = false,
+             raw_data = COALESCE(raw_data, '{}'::jsonb) || $3::jsonb, updated_at = NOW()
+         WHERE id = $1`,
+        [paperId, otp, JSON.stringify({ isStarted: true, examOtp: otp, sessionStartedAt, status: 'published', isVisible: true, isHidden: false })]
+      );
     }
+
+    await invalidateCache('published_papers');
+    await invalidateCache(`paper_meta:${paperId}`);
+    publishLiveEvent('paper_started', { id: paperId, isExam: Boolean(isExam), otp }).catch(() => {});
 
     // Send FCM notification to students of this department/semester
     try {
-      const { admin } = require('../firebase'); 
-      const paper = docData; 
-      // Get all students in the department
-      let studentsQuery = db.collection('users')
-        .where('role', '==', 'student')
-        .where('department', '==', paper.department);
+      if (admin && docData) {
+        const params = [docData.department];
+        let sql = `SELECT fcm_token FROM public.users WHERE role = 'student' AND department = $1 AND fcm_token IS NOT NULL AND fcm_token <> ''`;
+        if (docData.semester && docData.semester !== 'All' && docData.semester !== 'N/A') {
+          params.push(docData.semester);
+          sql += ` AND semester = $2`;
+        }
+        const stRes = await pool.query(sql, params);
+        const tokens = stRes.rows.map(r => r.fcm_token).filter(Boolean);
 
-      if (paper.semester && paper.semester !== 'All' && paper.semester !== 'N/A') {
-        studentsQuery = studentsQuery.where('semester', '==', paper.semester);
-      }
-      const studentsSnap = await studentsQuery.get();
-      
-      const tokens = [];
-      studentsSnap.forEach(s => { if (s.data().fcmToken) tokens.push(s.data().fcmToken); });
-      
-      if (tokens.length > 0) {
-        // Send in batches of 500 (FCM limit)
-        for (let i = 0; i < tokens.length; i += 500) {
-          const batch = tokens.slice(i, i + 500);
-          await admin.messaging().sendEachForMulticast({
-            tokens: batch,
-            notification: {
-              title: `📝 Exam Started: ${paper.subject || paper.title || paper.name}`,
-              body: `Your ${paper.department} exam is now open. Enter the OTP from your teacher to begin.`
-            },
-            android: {
-              priority: 'high',
-              notification: { channelId: 'exam_alerts' }
-            }
-          });
+        if (tokens.length > 0) {
+          for (let i = 0; i < tokens.length; i += 500) {
+            const batch = tokens.slice(i, i + 500);
+            await admin.messaging().sendEachForMulticast({
+              tokens: batch,
+              notification: {
+                title: `📝 Exam Started: ${docData.subject || docData.title || docData.name}`,
+                body: `Your ${docData.department} exam is now open. Enter the OTP from your teacher to begin.`
+              },
+              android: {
+                priority: 'high',
+                notification: { channelId: 'exam_alerts' }
+              }
+            });
+          }
         }
       }
     } catch (fcmErr) {
       console.warn('FCM notification failed (non-critical):', fcmErr.message);
     }
-    
+
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: error.message });

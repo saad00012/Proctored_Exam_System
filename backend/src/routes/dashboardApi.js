@@ -1,0 +1,412 @@
+const express = require('express');
+const router = express.Router();
+const crypto = require('crypto');
+const {
+  pool,
+  mapUserRow,
+  mapExamRow,
+  mapPaperRow,
+  mapQuestionRow,
+  mapAttemptRow
+} = require('../pgDb');
+const { verifyToken, isAdmin, isTeacherOrAdmin } = require('../middleware/auth');
+const { getOrSetCache, invalidateCache, publishLiveEvent, liveEventBus } = require('../redis');
+const { admin } = require('../firebase');
+
+// 1. Single-call Dashboard Bootstrap (replaces multiple Firestore getDocs/onSnapshot on login)
+router.get('/api/bootstrap', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: Faculty or Admin privileges required.' });
+  }
+
+  try {
+    const [examsRes, papersRes, settingsRes, domainsRes] = await Promise.all([
+      pool.query('SELECT * FROM public.exams ORDER BY created_at DESC'),
+      pool.query('SELECT * FROM public.papers ORDER BY created_at DESC'),
+      pool.query('SELECT doc_id, raw_data FROM public.settings'),
+      pool.query('SELECT domain, is_active FROM public.allowed_domains')
+    ]);
+
+    const settingsMap = {};
+    settingsRes.rows.forEach(r => {
+      settingsMap[r.doc_id] = r.raw_data || {};
+    });
+
+    const allowedDomains = domainsRes.rows
+      .filter(d => d.is_active !== false)
+      .map(d => d.domain);
+
+    res.json({
+      exams: examsRes.rows.map(mapExamRow),
+      papers: papersRes.rows.map(mapPaperRow),
+      departments: Array.isArray(settingsMap.departments?.list) ? settingsMap.departments.list : [],
+      maintenance: settingsMap.system_maintenance || { enabled: false },
+      policies: settingsMap.config || { defaultDuration: 45, warningThreshold: 3 },
+      allowedDomains: allowedDomains.length > 0 ? allowedDomains : ['dnyanshree.edu.in']
+    });
+  } catch (err) {
+    console.error('Error in /api/bootstrap:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Real-Time SSE Live Stream for LiveMonitor (backed by Valkey Pub/Sub + 0 Firestore reads)
+router.get('/api/live-stream', async (req, res) => {
+  // Support token via Authorization header or ?token= query param (for EventSource)
+  const token = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.split('Bearer ')[1]
+    : req.query.token;
+
+  if (!token || !admin) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  try {
+    const decoded = await admin.auth().verifyIdToken(token);
+    const uRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [decoded.uid]);
+    const userObj = uRes.rows.length > 0 ? mapUserRow(uRes.rows[0]) : { email: decoded.email, role: 'student' };
+    if (!isTeacherOrAdmin(userObj)) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+  } catch (_) {
+    return res.status(403).json({ error: 'Forbidden: Invalid token' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const sendEvent = (type, data) => {
+    res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  // Send initial 24h attempts snapshot
+  try {
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const attRes = await pool.query(
+      'SELECT * FROM public.exam_attempts WHERE started_at >= $1 OR updated_at >= $1 ORDER BY updated_at DESC',
+      [cutoff]
+    );
+    sendEvent('snapshot', { attempts: attRes.rows.map(mapAttemptRow) });
+  } catch (err) {
+    sendEvent('error', { message: err.message });
+  }
+
+  // Forward Valkey Pub/Sub events to SSE client
+  const onLiveEvent = async (evt) => {
+    try {
+      if (evt.payload?.attemptId) {
+        const aRes = await pool.query('SELECT * FROM public.exam_attempts WHERE id = $1 LIMIT 1', [evt.payload.attemptId]);
+        if (aRes.rows.length > 0) {
+          sendEvent('attempt_upsert', { attempt: mapAttemptRow(aRes.rows[0]) });
+          return;
+        }
+      }
+      sendEvent(evt.type || 'update', evt.payload || {});
+    } catch (_) {}
+  };
+
+  liveEventBus.on('event', onLiveEvent);
+
+  const keepAlive = setInterval(() => {
+    res.write(': ping\n\n');
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    liveEventBus.off('event', onLiveEvent);
+  });
+});
+
+// 3. Recent Attempts (last 7 days for Exam History)
+router.get('/api/attempts/recent', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const days = parseInt(req.query.days, 10) || 7;
+    const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    const attRes = await pool.query(
+      'SELECT * FROM public.exam_attempts WHERE started_at >= $1 ORDER BY started_at DESC',
+      [cutoff]
+    );
+    res.json({ attempts: attRes.rows.map(mapAttemptRow) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. Users Directory (on-demand)
+router.get('/api/users', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const uRes = await pool.query('SELECT * FROM public.users ORDER BY created_at DESC');
+    const users = uRes.rows.map(mapUserRow);
+    const teachers = users.filter(u => u.role === 'teacher');
+    const students = users.filter(u => u.role !== 'teacher');
+    res.json({ students, teachers, users });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Departments CRUD
+router.put('/api/settings/departments', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) return res.status(403).json({ error: 'Admin privileges required.' });
+  const { list } = req.body;
+  if (!Array.isArray(list) || list.length === 0) {
+    return res.status(400).json({ error: 'Departments list must be a non-empty array.' });
+  }
+  try {
+    const payload = {
+      list,
+      updatedAt: new Date().toISOString(),
+      updatedBy: req.user.email || 'admin'
+    };
+    await pool.query(
+      `INSERT INTO public.settings (doc_id, raw_data, updated_at)
+       VALUES ('departments', $1, NOW())
+       ON CONFLICT (doc_id) DO UPDATE SET raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [JSON.stringify(payload)]
+    );
+    res.json({ success: true, list });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. Exams CRUD
+router.post('/api/exams', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.body.id || crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+    const d = {
+      ...req.body,
+      id,
+      createdById: req.body.createdById || req.user.uid,
+      createdBy: req.body.createdBy || req.user.name,
+      createdByEmail: req.body.createdByEmail || req.user.email,
+      createdAt: req.body.createdAt || new Date().toISOString()
+    };
+    await pool.query(
+      `INSERT INTO public.exams (
+         id, name, title, subject, department, departments, semester, status,
+         duration_minutes, passing_percentage, is_visible, is_started, is_hidden,
+         schedule_start, schedule_end, exam_otp, created_by, created_by_id, created_by_email,
+         raw_data, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW(),NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name, title = EXCLUDED.title, subject = EXCLUDED.subject,
+         department = EXCLUDED.department, departments = EXCLUDED.departments, semester = EXCLUDED.semester,
+         status = EXCLUDED.status, duration_minutes = EXCLUDED.duration_minutes,
+         passing_percentage = EXCLUDED.passing_percentage, is_visible = EXCLUDED.is_visible,
+         is_started = EXCLUDED.is_started, is_hidden = EXCLUDED.is_hidden,
+         schedule_start = EXCLUDED.schedule_start, schedule_end = EXCLUDED.schedule_end,
+         exam_otp = EXCLUDED.exam_otp, raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [
+        id, d.name || d.title || '', d.title || d.name || '', d.subject || '',
+        d.department || 'Unassigned', JSON.stringify(d.departments || (d.department ? [d.department] : [])),
+        d.semester || 'N/A', d.status || 'draft',
+        parseInt(d.durationMinutes, 10) || 45, Number(d.passingPercentage) || 40,
+        d.isVisible !== false, Boolean(d.isStarted), Boolean(d.isHidden),
+        d.scheduleStart || null, d.scheduleEnd || null, d.examOtp || null,
+        d.createdBy, d.createdById, d.createdByEmail, JSON.stringify(d)
+      ]
+    );
+    await invalidateCache(`exam_meta:${id}`);
+    res.json({ success: true, exam: d });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete('/api/exams/:id', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.params.id;
+    await pool.query('DELETE FROM public.questions WHERE paper_id IN (SELECT id FROM public.papers WHERE exam_id = $1)', [id]);
+    await pool.query('DELETE FROM public.papers WHERE exam_id = $1', [id]);
+    await pool.query('DELETE FROM public.exams WHERE id = $1', [id]);
+    await invalidateCache('published_papers');
+    await invalidateCache(`exam_meta:${id}`);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 7. Papers CRUD
+router.post('/api/papers', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.body.id || crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+    const d = {
+      ...req.body,
+      id,
+      createdById: req.body.createdById || req.user.uid,
+      createdBy: req.body.createdBy || req.user.name,
+      createdByEmail: req.body.createdByEmail || req.user.email,
+      createdAt: req.body.createdAt || new Date().toISOString()
+    };
+    await pool.query(
+      `INSERT INTO public.papers (
+         id, exam_id, title, set_name, subject, department, departments, semester, status,
+         duration_minutes, passing_percentage, total_questions, question_count,
+         is_visible, is_started, is_hidden, schedule_start, schedule_end, exam_otp,
+         created_by, created_by_id, created_by_email, raw_data, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,NOW(),NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         exam_id = EXCLUDED.exam_id, title = EXCLUDED.title, set_name = EXCLUDED.set_name,
+         subject = EXCLUDED.subject, department = EXCLUDED.department, departments = EXCLUDED.departments,
+         semester = EXCLUDED.semester, status = EXCLUDED.status, duration_minutes = EXCLUDED.duration_minutes,
+         passing_percentage = EXCLUDED.passing_percentage, total_questions = EXCLUDED.total_questions,
+         question_count = EXCLUDED.question_count, is_visible = EXCLUDED.is_visible,
+         is_started = EXCLUDED.is_started, is_hidden = EXCLUDED.is_hidden,
+         schedule_start = EXCLUDED.schedule_start, schedule_end = EXCLUDED.schedule_end,
+         exam_otp = EXCLUDED.exam_otp, raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [
+        id, d.examId || null, d.title || '', d.setName || null, d.subject || '',
+        d.department || 'Unassigned', JSON.stringify(d.departments || (d.department ? [d.department] : [])),
+        d.semester || 'N/A', d.status || 'draft',
+        parseInt(d.durationMinutes, 10) || 45, Number(d.passingPercentage) || 40,
+        parseInt(d.totalQuestions, 10) || 0, parseInt(d.questionCount || d.totalQuestions, 10) || 0,
+        d.isVisible !== false, Boolean(d.isStarted), Boolean(d.isHidden),
+        d.scheduleStart || null, d.scheduleEnd || null, d.examOtp || null,
+        d.createdBy, d.createdById, d.createdByEmail, JSON.stringify(d)
+      ]
+    );
+    await invalidateCache('published_papers');
+    await invalidateCache(`paper_meta:${id}`);
+    res.json({ success: true, paper: d });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete('/api/papers/:id', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.params.id;
+    await pool.query('DELETE FROM public.questions WHERE paper_id = $1', [id]);
+    await pool.query('DELETE FROM public.papers WHERE id = $1', [id]);
+    await invalidateCache('published_papers');
+    await invalidateCache(`paper_meta:${id}`);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 8. Questions CRUD (supports ?paperId= filter or full list)
+router.get('/api/questions', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const { paperId } = req.query;
+    const qRes = paperId
+      ? await pool.query('SELECT * FROM public.questions WHERE paper_id = $1 ORDER BY order_index ASC, id ASC', [paperId])
+      : await pool.query('SELECT * FROM public.questions ORDER BY order_index ASC, created_at ASC');
+    res.json({ questions: qRes.rows.map(mapQuestionRow) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/api/questions', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.body.id || crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+    const q = { ...req.body, id, createdAt: req.body.createdAt || new Date().toISOString() };
+    await pool.query(
+      `INSERT INTO public.questions (id, paper_id, question_text, question_image_url, options, correct_option_index, marks, subject, order_index, raw_data, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         paper_id = EXCLUDED.paper_id, question_text = EXCLUDED.question_text,
+         question_image_url = EXCLUDED.question_image_url, options = EXCLUDED.options,
+         correct_option_index = EXCLUDED.correct_option_index, marks = EXCLUDED.marks,
+         subject = EXCLUDED.subject, order_index = EXCLUDED.order_index, raw_data = EXCLUDED.raw_data`,
+      [
+        id, q.paperId || null, q.questionText || '', q.questionImageUrl || null,
+        JSON.stringify(q.options || []),
+        q.correctOptionIndex !== undefined ? parseInt(q.correctOptionIndex, 10) : null,
+        Number(q.marks) > 0 ? Number(q.marks) : 1,
+        q.subject || null, parseInt(q.order, 10) || 0, JSON.stringify(q)
+      ]
+    );
+    if (q.paperId) await invalidateCache(`paper_questions:${q.paperId}`);
+    res.json({ success: true, question: q });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete('/api/questions/:id', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const qRes = await pool.query('DELETE FROM public.questions WHERE id = $1 RETURNING paper_id', [req.params.id]);
+    if (qRes.rows.length > 0 && qRes.rows[0].paper_id) {
+      await invalidateCache(`paper_questions:${qRes.rows[0].paper_id}`);
+    }
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 9. Question Bank CRUD
+router.get('/api/question-bank', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const resQb = await pool.query('SELECT * FROM public.question_bank ORDER BY created_at DESC');
+    const items = resQb.rows.map(r => ({
+      ...(r.raw_data || {}),
+      id: r.id,
+      subject: r.subject,
+      department: r.department,
+      semester: r.semester,
+      questionText: r.question_text,
+      options: r.options || [],
+      correctOptionIndex: r.correct_option_index,
+      marks: Number(r.marks) || 1,
+      createdBy: r.created_by
+    }));
+    res.json({ items });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/api/question-bank', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const id = req.body.id || crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+    const q = { ...req.body, id, createdBy: req.body.createdBy || req.user.name, createdAt: new Date().toISOString() };
+    await pool.query(
+      `INSERT INTO public.question_bank (id, subject, department, semester, question_text, options, correct_option_index, marks, created_by, raw_data, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         subject = EXCLUDED.subject, department = EXCLUDED.department, semester = EXCLUDED.semester,
+         question_text = EXCLUDED.question_text, options = EXCLUDED.options,
+         correct_option_index = EXCLUDED.correct_option_index, marks = EXCLUDED.marks, raw_data = EXCLUDED.raw_data`,
+      [
+        id, q.subject || null, q.department || null, q.semester || null,
+        q.questionText || '', JSON.stringify(q.options || []),
+        q.correctOptionIndex !== undefined ? parseInt(q.correctOptionIndex, 10) : null,
+        Number(q.marks) > 0 ? Number(q.marks) : 1, q.createdBy, JSON.stringify(q)
+      ]
+    );
+    res.json({ success: true, item: q });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete('/api/question-bank/:id', verifyToken, async (req, res) => {
+  if (!isTeacherOrAdmin(req.user)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    await pool.query('DELETE FROM public.question_bank WHERE id = $1', [req.params.id]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+module.exports = router;

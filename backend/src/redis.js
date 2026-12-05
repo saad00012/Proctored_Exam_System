@@ -127,4 +127,45 @@ async function invalidateCache(key) {
   }
 }
 
-module.exports = { redis, getOrSetCache, invalidateCache };
+const EventEmitter = require('events');
+const liveEventBus = new EventEmitter();
+liveEventBus.setMaxListeners(200);
+
+const LIVE_CHANNEL = 'proctor:live_events';
+
+/**
+ * Publish a live proctoring event (attempt_update, violation, paper_update, etc.)
+ * Uses Valkey/Redis Pub/Sub when ready, and local EventEmitter as instant fallback.
+ */
+async function publishLiveEvent(eventType, payload = {}) {
+  const event = {
+    type: eventType,
+    payload,
+    timestamp: Date.now()
+  };
+
+  if (redis && redis.status === 'ready') {
+    try {
+      await redis.publish(LIVE_CHANNEL, JSON.stringify(event));
+      return;
+    } catch (_) {}
+  }
+  liveEventBus.emit('event', event);
+}
+
+let redisSubscriber = null;
+if (redis && Redis) {
+  try {
+    redisSubscriber = redis.duplicate();
+    redisSubscriber.subscribe(LIVE_CHANNEL).catch(() => {});
+    redisSubscriber.on('message', (_channel, message) => {
+      try {
+        const parsed = JSON.parse(message);
+        liveEventBus.emit('event', parsed);
+      } catch (_) {}
+    });
+    redisSubscriber.on('error', () => {});
+  } catch (_) {}
+}
+
+module.exports = { redis, getOrSetCache, invalidateCache, publishLiveEvent, liveEventBus };

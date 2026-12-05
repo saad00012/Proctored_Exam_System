@@ -11,6 +11,7 @@ const paperRoutes = require('./routes/papers');
 const teacherRoutes = require('./routes/teacher');
 const adminRoutes = require('./routes/admin');
 const archiveRoutes = require('./routes/archive');
+const dashboardApiRoutes = require('./routes/dashboardApi');
 const { startSweepService } = require('./services/sweepService');
 const { startWeeklyBackupService } = require('./services/weeklyBackupService');
 
@@ -139,6 +140,7 @@ app.use('/', paperRoutes);
 app.use('/teacher', teacherRoutes);
 app.use('/admin', adminRoutes);
 app.use('/', archiveRoutes);
+app.use('/', dashboardApiRoutes);
 
 // Global Error Handler
 app.use((err, req, res, next) => {

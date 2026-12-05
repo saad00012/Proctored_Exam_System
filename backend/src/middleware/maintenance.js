@@ -1,6 +1,6 @@
-const { db } = require('../firebase');
+const pool = require('../supabase');
 
-// In-memory cache for maintenance settings (TTL: 15 seconds to minimize Firestore reads)
+// In-memory cache for maintenance settings (TTL: 15 seconds)
 let maintenanceCache = {
   data: {
     enabled: false,
@@ -19,10 +19,10 @@ const getMaintenanceConfig = async () => {
   }
 
   try {
-    if (db) {
-      const doc = await db.collection('settings').doc('system_maintenance').get();
-      if (doc.exists) {
-        const d = doc.data();
+    if (pool) {
+      const res = await pool.query('SELECT raw_data FROM public.settings WHERE doc_id = $1 LIMIT 1', ['system_maintenance']);
+      if (res.rows.length > 0 && res.rows[0].raw_data) {
+        const d = res.rows[0].raw_data;
         maintenanceCache.data = {
           enabled: Boolean(d.enabled),
           message: d.message || 'System upgrade in progress. Regular services will resume shortly.',
@@ -41,7 +41,7 @@ const getMaintenanceConfig = async () => {
       }
     }
   } catch (err) {
-    console.warn('Could not read maintenance config from Firestore:', err.message);
+    console.warn('Could not read maintenance config from PostgreSQL:', err.message);
   }
   maintenanceCache.cachedAt = now;
   return maintenanceCache.data;

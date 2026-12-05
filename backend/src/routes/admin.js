@@ -1,8 +1,10 @@
 const express = require('express');
 const router = express.Router();
-const { admin, db } = require('../firebase');
+const crypto = require('crypto');
+const { admin } = require('../firebase');
+const { pool, mapUserRow } = require('../pgDb');
 const { verifyToken, isAdmin, isTeacherOrAdmin } = require('../middleware/auth');
-const { getOrSetCache, invalidateCache } = require('../redis');
+const { getOrSetCache, invalidateCache, publishLiveEvent } = require('../redis');
 const { recordBackendOp } = require('../middleware/telemetry');
 
 // Helper to check if caller has permission over a student target
@@ -28,20 +30,20 @@ router.patch('/users/:uid/suspend', verifyToken, async (req, res) => {
       return res.status(400).json({ error: 'Suspended field must be a boolean.' });
     }
 
-    const targetDoc = await db.collection('users').doc(uid).get();
-    if (!targetDoc.exists) {
+    const targetRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [uid]);
+    if (targetRes.rows.length === 0) {
       return res.status(404).json({ error: 'User not found.' });
     }
-    const targetData = targetDoc.data();
+    const targetData = mapUserRow(targetRes.rows[0]);
 
     if (!canManageUser(req.user, targetData)) {
       return res.status(403).json({ error: 'Forbidden: You do not have permission to modify this user.' });
     }
 
-    await db.collection('users').doc(uid).update({ 
-      suspended: suspended, 
-      suspendedAt: suspended ? new Date().toISOString() : null 
-    });
+    await pool.query(
+      'UPDATE public.users SET suspended = $2, suspended_at = $3, updated_at = NOW() WHERE uid = $1',
+      [uid, suspended, suspended ? new Date() : null]
+    );
 
     // Invalidate Redis profile cache so suspension takes effect immediately
     await invalidateCache(`user_profile:${uid}`);
@@ -65,29 +67,27 @@ router.patch('/users/:uid/verify-email', verifyToken, async (req, res) => {
     const { uid } = req.params;
     const { emailVerified = true } = req.body;
 
-    const targetDoc = await db.collection('users').doc(uid).get();
-    if (!targetDoc.exists) {
+    const targetRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [uid]);
+    if (targetRes.rows.length === 0) {
       return res.status(404).json({ error: 'User not found.' });
     }
-    const targetData = targetDoc.data();
+    const targetData = mapUserRow(targetRes.rows[0]);
 
     if (!canManageUser(req.user, targetData)) {
       return res.status(403).json({ error: 'Forbidden: You do not have permission to modify this user.' });
     }
 
-    // 1. Update Firebase Auth record so client authentication passes
     try {
       await admin.auth().updateUser(uid, { emailVerified: Boolean(emailVerified) });
     } catch (authErr) {
       console.warn(`Could not update Firebase Auth emailVerified for ${uid}:`, authErr.message);
     }
 
-    // 2. Update Firestore profile document
-    await db.collection('users').doc(uid).update({
-      emailVerified: Boolean(emailVerified),
-      emailVerifiedAt: emailVerified ? new Date().toISOString() : null,
-      emailVerifiedBy: req.user.email || req.user.name || 'Faculty'
-    });
+    await pool.query(
+      `UPDATE public.users SET email_verified = $2, updated_at = NOW() WHERE uid = $1`,
+      [uid, Boolean(emailVerified)]
+    );
+    await invalidateCache(`user_profile:${uid}`);
 
     console.log(`[Admin/Faculty] Set emailVerified=${emailVerified} for user ${uid}`);
     res.json({ success: true, uid, emailVerified: Boolean(emailVerified) });
@@ -116,21 +116,16 @@ const executeClearStudentLockout = async (uid, targetData, caller, options = {})
     }
   }
 
-  // 1. Unsuspend and mark verified in Firestore, update email, clean originalEmail if restored
-  const userUpdates = {
-    suspended: false,
-    suspendedAt: null,
-    emailVerified: true,
-    email: finalLoginEmail,
-    lastUnblockedAt: new Date().toISOString(),
-    unblockedBy: caller?.email || caller?.name || 'Admin',
-  };
-  if (!options.useAlias && targetData.originalEmail) {
-    userUpdates.originalEmail = admin.firestore.FieldValue.delete();
-  } else if (options.useAlias && finalLoginEmail !== targetData.email) {
-    userUpdates.originalEmail = targetData.originalEmail || targetData.email;
-  }
-  await db.collection('users').doc(uid).update(userUpdates);
+  // 1. Unsuspend and mark verified in PostgreSQL
+  await pool.query(
+    `UPDATE public.users
+     SET suspended = false, suspended_at = NULL, email_verified = true, email = $2,
+         unusual_activity = false, security_locked = false, is_blocked = false, login_attempts = 0,
+         updated_at = NOW()
+     WHERE uid = $1`,
+    [uid, finalLoginEmail]
+  );
+  await invalidateCache(`user_profile:${uid}`);
 
   // 2. Clear Firebase Auth lockouts, reset password, enable account, revoke refresh tokens
   try {
@@ -157,50 +152,34 @@ const executeClearStudentLockout = async (uid, targetData, caller, options = {})
     }
   }
 
-  // 3. Reset any blocked / failed attempt in Firestore to allow student back into the exam
-  const attemptsSnap = await db.collection('exam_attempts')
-    .where('studentId', '==', uid)
-    .get();
-
-  const batch = db.batch();
-  let unblockedAttemptsCount = 0;
-
-  attemptsSnap.forEach(attDoc => {
-    const att = attDoc.data();
-    if (['blocked_pending_review', 'malpractice_failed', 'exited_on_violation'].includes(att.status)) {
-      batch.update(attDoc.ref, {
-        status: 'started',
-        warnings: 0,
-        startedAt: new Date().toISOString(),
-        lastUnblockedAt: new Date().toISOString()
-      });
-      unblockedAttemptsCount++;
-    } else if (att.status === 'started' && (att.warnings || 0) > 0) {
-      batch.update(attDoc.ref, {
-        warnings: 0
-      });
-    }
-  });
+  // 3. Reset any blocked / failed attempt in PostgreSQL
+  const updAtt = await pool.query(
+    `UPDATE public.exam_attempts
+     SET status = 'started', warnings = 0, started_at = NOW(), updated_at = NOW()
+     WHERE student_id = $1 AND status IN ('blocked_pending_review', 'malpractice_failed', 'exited_on_violation')`,
+    [uid]
+  );
+  await pool.query(
+    `UPDATE public.exam_attempts SET warnings = 0, updated_at = NOW() WHERE student_id = $1 AND status = 'started' AND warnings > 0`,
+    [uid]
+  );
+  const unblockedAttemptsCount = updAtt.rowCount || 0;
 
   // 4. Clear all proctoring violation logs for this student
-  const violSnap = await db.collection('violations')
-    .where('studentId', '==', uid)
-    .get();
-  violSnap.forEach(vDoc => batch.delete(vDoc.ref));
+  const delVio = await pool.query('DELETE FROM public.violations WHERE student_id = $1', [uid]);
+  const deletedViolationsCount = delVio.rowCount || 0;
 
-  await batch.commit();
+  publishLiveEvent('attempt_update', { studentId: uid, status: 'started' }).catch(() => {});
 
   // 5. Record action in audit logs
   try {
-    await db.collection('audit_logs').add({
-      timestamp: new Date().toISOString(),
-      action: 'clear_student_lockout',
-      teacherEmail: caller?.email || 'Admin',
-      teacherName: caller?.name || 'Faculty',
-      studentId: uid,
-      studentName: targetData.name || '',
-      details: `Cleared unusual activity (loginEmail: ${finalLoginEmail}), unblocked ${unblockedAttemptsCount} exam session(s), and deleted ${violSnap.size} violation record(s).`
-    });
+    const logId = crypto.randomUUID();
+    const details = `Cleared unusual activity (loginEmail: ${finalLoginEmail}), unblocked ${unblockedAttemptsCount} exam session(s), and deleted ${deletedViolationsCount} violation record(s).`;
+    await pool.query(
+      `INSERT INTO public.audit_logs (id, action, teacher_email, teacher_name, student_id, student_name, details, timestamp, raw_data)
+       VALUES ($1, 'clear_student_lockout', $2, $3, $4, $5, $6, NOW(), $7)`,
+      [logId, caller?.email || 'Admin', caller?.name || 'Faculty', uid, targetData.name || '', details, JSON.stringify({ action: 'clear_student_lockout', details, timestamp: new Date().toISOString() })]
+    );
   } catch (_) {}
 
   return {
@@ -208,7 +187,7 @@ const executeClearStudentLockout = async (uid, targetData, caller, options = {})
     loginEmail: finalLoginEmail,
     password: tempPassword,
     unblockedAttemptsCount,
-    deletedViolationsCount: violSnap.size
+    deletedViolationsCount
   };
 };
 
@@ -217,11 +196,11 @@ router.post('/users/:uid/clear-unusual-activity', verifyToken, async (req, res) 
   try {
     const { uid } = req.params;
 
-    const targetDoc = await db.collection('users').doc(uid).get();
-    if (!targetDoc.exists) {
+    const targetRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [uid]);
+    if (targetRes.rows.length === 0) {
       return res.status(404).json({ error: 'User not found.' });
     }
-    const targetData = targetDoc.data();
+    const targetData = mapUserRow(targetRes.rows[0]);
 
     if (!canManageUser(req.user, targetData)) {
       return res.status(403).json({ error: 'Forbidden: You do not have permission to modify this user.' });
@@ -255,44 +234,33 @@ router.post('/unblock-student-by-query', verifyToken, async (req, res) => {
     }
     const q = rawQuery.trim().toLowerCase();
 
-    let targetDoc = null;
     let targetUid = null;
     let targetData = null;
+    const rawTrimmed = rawQuery.trim();
 
-    // Check direct doc ID
-    const directDoc = await db.collection('users').doc(rawQuery.trim()).get();
-    if (directDoc.exists) {
-      targetDoc = directDoc;
-    }
-
-    // Check email
-    if (!targetDoc) {
-      const emailSnap = await db.collection('users').where('email', '==', rawQuery.trim()).limit(1).get();
-      if (!emailSnap.empty) targetDoc = emailSnap.docs[0];
-    }
-    if (!targetDoc) {
-      const emailSnap = await db.collection('users').where('email', '==', q).limit(1).get();
-      if (!emailSnap.empty) targetDoc = emailSnap.docs[0];
-    }
-    // Check originalEmail
-    if (!targetDoc) {
-      const origSnap = await db.collection('users').where('originalEmail', '==', rawQuery.trim()).limit(1).get();
-      if (!origSnap.empty) targetDoc = origSnap.docs[0];
-    }
-    // Check prnNumber
-    if (!targetDoc) {
-      const prnSnap = await db.collection('users').where('prnNumber', '==', rawQuery.trim()).limit(1).get();
-      if (!prnSnap.empty) targetDoc = prnSnap.docs[0];
+    const findRes = await pool.query(
+      `SELECT * FROM public.users
+       WHERE uid = $1
+          OR LOWER(email) = $2
+          OR UPPER(prn_number) = UPPER($1)
+          OR LOWER(raw_data->>'originalEmail') = $2
+       LIMIT 1`,
+      [rawTrimmed, q]
+    );
+    if (findRes.rows.length > 0) {
+      targetData = mapUserRow(findRes.rows[0]);
+      targetUid = targetData.uid;
     }
 
     // Fallback: Check Firebase Auth by email
-    if (!targetDoc && q.includes('@')) {
+    if (!targetData && q.includes('@')) {
       try {
         const authUser = await admin.auth().getUserByEmail(q);
         if (authUser) {
-          const authDoc = await db.collection('users').doc(authUser.uid).get();
-          if (authDoc.exists) {
-            targetDoc = authDoc;
+          const authRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [authUser.uid]);
+          if (authRes.rows.length > 0) {
+            targetData = mapUserRow(authRes.rows[0]);
+            targetUid = targetData.uid;
           } else {
             targetUid = authUser.uid;
             targetData = {
@@ -302,19 +270,20 @@ router.post('/unblock-student-by-query', verifyToken, async (req, res) => {
               role: 'student',
               department: 'All'
             };
-            await db.collection('users').doc(targetUid).set(targetData);
-            targetDoc = await db.collection('users').doc(targetUid).get();
+            await pool.query(
+              `INSERT INTO public.users (uid, name, email, role, department, raw_data, created_at, updated_at)
+               VALUES ($1, $2, $3, 'student', 'All', $4, NOW(), NOW())
+               ON CONFLICT (uid) DO NOTHING`,
+              [targetUid, targetData.name, targetData.email, JSON.stringify(targetData)]
+            );
           }
         }
       } catch (_) {}
     }
 
-    if (!targetDoc) {
+    if (!targetData || !targetUid) {
       return res.status(404).json({ error: `No student found matching "${rawQuery}". Please verify the Email or PRN.` });
     }
-
-    targetUid = targetDoc.id;
-    targetData = targetDoc.data();
 
     if (!canManageUser(req.user, targetData)) {
       return res.status(403).json({ error: 'Forbidden: You do not have permission to manage this student.' });
@@ -339,34 +308,31 @@ router.post('/unblock-student-by-query', verifyToken, async (req, res) => {
   }
 });
 
-// Delete a user entirely (Auth + Firestore) - ADMIN or FACULTY for department students
+// Delete a user entirely (Auth + PostgreSQL) - ADMIN or FACULTY for department students
 router.delete('/users/:uid', verifyToken, async (req, res) => {
   try {
     const { uid } = req.params;
 
-    const targetDoc = await db.collection('users').doc(uid).get();
-    if (!targetDoc.exists) {
+    const targetRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [uid]);
+    if (targetRes.rows.length === 0) {
       return res.status(404).json({ error: 'User not found.' });
     }
-    const targetData = targetDoc.data();
+    const targetData = mapUserRow(targetRes.rows[0]);
 
     if (!canManageUser(req.user, targetData)) {
       return res.status(403).json({ error: 'Forbidden: Insufficient privileges.' });
     }
 
-    // Delete from Firebase Auth (if exists)
     try {
       await admin.auth().deleteUser(uid);
     } catch (authErr) {
-      if (authErr.code === 'auth/user-not-found') {
-        console.log(`User ${uid} not found in Firebase Auth, proceeding to delete from Firestore.`);
-      } else {
+      if (authErr.code !== 'auth/user-not-found') {
         throw authErr;
       }
     }
-    
-    // Delete from Firestore
-    await db.collection('users').doc(uid).delete();
+
+    await pool.query('DELETE FROM public.users WHERE uid = $1', [uid]);
+    await invalidateCache(`user_profile:${uid}`);
 
     res.json({ success: true, message: 'User deleted successfully.' });
   } catch (error) {
@@ -391,18 +357,16 @@ router.post('/users/batch-delete-by-department', verifyToken, async (req, res) =
       return res.status(400).json({ error: 'Explicit confirmation required. Pass confirm: "CONFIRM_DELETE".' });
     }
 
-    const usersSnap = await db.collection('users')
-      .where('role', '==', 'student')
-      .get();
+    const usersRes = await pool.query("SELECT * FROM public.users WHERE role = 'student'");
 
     const matchedStudents = [];
-    usersSnap.forEach(doc => {
-      const data = doc.data();
+    usersRes.rows.forEach(row => {
+      const data = mapUserRow(row);
       const userDept = (data.department || '').trim().toLowerCase();
       const userDepts = (data.departments || []).map(d => String(d).trim().toLowerCase());
       const targetDept = department.trim().toLowerCase();
 
-      const isDeptMatch = 
+      const isDeptMatch =
         userDept === targetDept ||
         userDepts.includes(targetDept) ||
         (targetDept.includes('aids') || targetDept.includes('ai & ds')) &&
@@ -418,7 +382,7 @@ router.post('/users/batch-delete-by-department', verifyToken, async (req, res) =
 
       if (isDeptMatch && isSemMatch) {
         matchedStudents.push({
-          uid: doc.id,
+          uid: data.uid,
           name: data.name || 'Unknown',
           email: data.email || '',
           prn: data.prnNumber || 'N/A',
@@ -436,7 +400,6 @@ router.post('/users/batch-delete-by-department', verifyToken, async (req, res) =
 
     for (const student of matchedStudents) {
       try {
-        // 1. Delete from Firebase Auth
         try {
           await admin.auth().deleteUser(student.uid);
         } catch (authErr) {
@@ -445,32 +408,21 @@ router.post('/users/batch-delete-by-department', verifyToken, async (req, res) =
           }
         }
 
-        // 2. Delete from Firestore users
-        await db.collection('users').doc(student.uid).delete();
-
-        // 3. Delete linked exam attempts
-        const attemptsSnap = await db.collection('exam_attempts').where('studentId', '==', student.uid).get();
-        if (!attemptsSnap.empty) {
-          const batch = db.batch();
-          attemptsSnap.forEach(d => batch.delete(d.ref));
-          await batch.commit();
-        }
-
+        await pool.query('DELETE FROM public.users WHERE uid = $1', [student.uid]);
+        await pool.query('DELETE FROM public.exam_attempts WHERE student_id = $1', [student.uid]);
+        await invalidateCache(`user_profile:${student.uid}`);
         deletedCount++;
       } catch (err) {
         errors.push({ uid: student.uid, error: err.message });
       }
     }
 
-    // Audit log
-    await db.collection('audit_logs').add({
-      action: 'batch_delete_students',
-      department,
-      semester: semester || 'All',
-      deletedCount,
-      performedBy: req.user.email || req.user.name || 'Admin',
-      timestamp: new Date().toISOString()
-    });
+    const logId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO public.audit_logs (id, action, teacher_email, details, timestamp, raw_data)
+       VALUES ($1, 'batch_delete_students', $2, $3, NOW(), $4)`,
+      [logId, req.user.email || req.user.name || 'Admin', `Deleted ${deletedCount} student(s) from ${department} (${semester || 'All'})`, JSON.stringify({ action: 'batch_delete_students', department, semester: semester || 'All', deletedCount })]
+    );
     recordBackendOp(req, 'delete', 'users', deletedCount).catch(() => {});
     recordBackendOp(req, 'write', 'audit_logs', 1).catch(() => {});
 
@@ -494,14 +446,12 @@ router.put('/users/:uid', verifyToken, async (req, res) => {
     const isSelf = req.user.uid === uid;
     const isUserAdmin = isAdmin(req.user);
 
-    const userRef = db.collection('users').doc(uid);
-    const userDoc = await userRef.get();
-    
-    if (!userDoc.exists) {
-      return res.status(404).json({ error: 'User not found in Firestore.' });
+    const userRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [uid]);
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({ error: 'User not found.' });
     }
 
-    const targetData = userDoc.data();
+    const targetData = mapUserRow(userRes.rows[0]);
     const canFacultyManage = canManageUser(req.user, targetData);
 
     if (!isUserAdmin && !isSelf && !canFacultyManage) {
@@ -521,7 +471,33 @@ router.put('/users/:uid', verifyToken, async (req, res) => {
     if (prnNumber !== undefined) updates.prnNumber = prnNumber ? prnNumber.toUpperCase() : 'N/A';
     if (preferences !== undefined) updates.preferences = preferences;
 
-    await userRef.update(updates);
+    await pool.query(
+      `UPDATE public.users
+       SET name = COALESCE($2, name),
+           department = COALESCE($3, department),
+           departments = COALESCE($4, departments),
+           role = COALESCE($5, role),
+           email = COALESCE($6, email),
+           semester = COALESCE($7, semester),
+           phone_number = COALESCE($8, phone_number),
+           prn_number = COALESCE($9, prn_number),
+           raw_data = COALESCE(raw_data, '{}'::jsonb) || $10::jsonb,
+           updated_at = NOW()
+       WHERE uid = $1`,
+      [
+        uid,
+        updates.name ?? null,
+        updates.department ?? null,
+        updates.departments ? JSON.stringify(updates.departments) : null,
+        updates.role ?? null,
+        updates.email ?? null,
+        updates.semester ?? null,
+        updates.phoneNumber ?? null,
+        updates.prnNumber ?? null,
+        JSON.stringify(updates)
+      ]
+    );
+    await invalidateCache(`user_profile:${uid}`);
 
     // Also sync name/email to Firebase Auth record
     const authUpdates = {};
@@ -602,7 +578,16 @@ router.post('/create-user', verifyToken, async (req, res) => {
       createdAt: new Date().toISOString()
     };
 
-    await db.collection('users').doc(uid).set(userProfile);
+    await pool.query(
+      `INSERT INTO public.users (uid, name, email, role, department, departments, semester, prn_number, phone_number, college_domain, raw_data, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW(),NOW())
+       ON CONFLICT (uid) DO UPDATE SET raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [
+        uid, userProfile.name, userProfile.email, userProfile.role, userProfile.department,
+        JSON.stringify(userProfile.departments), userProfile.semester, userProfile.prnNumber,
+        userProfile.phoneNumber, userProfile.collegeDomain, JSON.stringify(userProfile)
+      ]
+    );
 
     console.log(`[Admin/Faculty] Created new ${userProfile.role} account: ${email} (uid: ${uid})`);
     res.json({ success: true, uid, message: `${userProfile.role} account created successfully.` });
@@ -624,11 +609,11 @@ router.post('/users/:uid/reset-password', verifyToken, async (req, res) => {
     const { uid } = req.params;
     const { mode, newPassword } = req.body;
 
-    const userDoc = await db.collection('users').doc(uid).get();
-    if (!userDoc.exists) {
+    const userRes = await pool.query('SELECT * FROM public.users WHERE uid = $1 LIMIT 1', [uid]);
+    if (userRes.rows.length === 0) {
       return res.status(404).json({ error: 'User not found.' });
     }
-    const targetData = userDoc.data();
+    const targetData = mapUserRow(userRes.rows[0]);
     const canFacultyManage = canManageUser(req.user, targetData);
 
     if (!isUserAdmin && !isSelf && !canFacultyManage) {
@@ -662,13 +647,12 @@ router.post('/users/:uid/reset-password', verifyToken, async (req, res) => {
 // Global exam policies GET
 router.get('/policies', verifyToken, async (req, res) => {
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
     let defaultDuration = 45;
     let warningThreshold = 3;
-    const configDoc = await db.collection('settings').doc('config').get();
-    if (configDoc.exists) {
-      defaultDuration = configDoc.data().defaultDuration || 45;
-      warningThreshold = configDoc.data().warningThreshold || 3;
+    const cfgRes = await pool.query('SELECT raw_data FROM public.settings WHERE doc_id = $1 LIMIT 1', ['config']);
+    if (cfgRes.rows.length > 0 && cfgRes.rows[0].raw_data) {
+      defaultDuration = cfgRes.rows[0].raw_data.defaultDuration || 45;
+      warningThreshold = cfgRes.rows[0].raw_data.warningThreshold || 3;
     }
     res.json({ defaultDuration, warningThreshold });
   } catch (error) {
@@ -686,12 +670,17 @@ router.post('/policies', verifyToken, async (req, res) => {
     return res.status(400).json({ error: 'Duration and threshold are required.' });
   }
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-    await db.collection('settings').doc('config').set({
-      defaultDuration: parseInt(defaultDuration),
-      warningThreshold: parseInt(warningThreshold),
+    const payload = {
+      defaultDuration: parseInt(defaultDuration, 10),
+      warningThreshold: parseInt(warningThreshold, 10),
       updatedAt: new Date().toISOString()
-    });
+    };
+    await pool.query(
+      `INSERT INTO public.settings (doc_id, raw_data, updated_at) VALUES ('config', $1, NOW())
+       ON CONFLICT (doc_id) DO UPDATE SET raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [JSON.stringify(payload)]
+    );
+    await invalidateCache('settings:config');
     res.json({ message: 'Global exam policies updated successfully' });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -701,10 +690,9 @@ router.post('/policies', verifyToken, async (req, res) => {
 // App Version & Update Settings GET (Public / Authenticated)
 router.get('/app-version', async (req, res) => {
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-    const versionDoc = await db.collection('settings').doc('app_version').get();
-    if (versionDoc.exists) {
-      return res.json(versionDoc.data());
+    const vRes = await pool.query('SELECT raw_data FROM public.settings WHERE doc_id = $1 LIMIT 1', ['app_version']);
+    if (vRes.rows.length > 0 && vRes.rows[0].raw_data) {
+      return res.json(vRes.rows[0].raw_data);
     }
     return res.json({
       minRequiredVersionCode: 1,
@@ -726,10 +714,9 @@ router.post('/app-version', verifyToken, async (req, res) => {
   }
   const { minRequiredVersionCode, latestVersionCode, latestVersionName, apkDownloadUrl, releaseNotes, forceUpdate } = req.body;
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
     const payload = {
-      minRequiredVersionCode: parseInt(minRequiredVersionCode) || 1,
-      latestVersionCode: parseInt(latestVersionCode) || 1,
+      minRequiredVersionCode: parseInt(minRequiredVersionCode, 10) || 1,
+      latestVersionCode: parseInt(latestVersionCode, 10) || 1,
       latestVersionName: String(latestVersionName || '1.0').trim(),
       apkDownloadUrl: String(apkDownloadUrl || '').trim(),
       releaseNotes: String(releaseNotes || '').trim(),
@@ -737,7 +724,12 @@ router.post('/app-version', verifyToken, async (req, res) => {
       updatedAt: new Date().toISOString(),
       updatedBy: req.user.email || req.user.uid
     };
-    await db.collection('settings').doc('app_version').set(payload, { merge: true });
+    await pool.query(
+      `INSERT INTO public.settings (doc_id, raw_data, updated_at) VALUES ('app_version', $1, NOW())
+       ON CONFLICT (doc_id) DO UPDATE SET raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [JSON.stringify(payload)]
+    );
+    await invalidateCache('settings:app_version');
     res.json({ success: true, message: 'App update policy saved successfully.', settings: payload });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -751,46 +743,10 @@ router.post('/database/clear-attempts', verifyToken, async (req, res) => {
   }
 
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-
-    let deletedAttempts = 0;
-    let deletedViolations = 0;
-
-    // Clear exam_attempts
-    const attemptsSnap = await db.collection('exam_attempts').get();
-    const batches = [];
-    let currentBatch = db.batch();
-    let opCount = 0;
-
-    attemptsSnap.forEach(doc => {
-      currentBatch.delete(doc.ref);
-      opCount++;
-      deletedAttempts++;
-      if (opCount === 450) {
-        batches.push(currentBatch.commit());
-        currentBatch = db.batch();
-        opCount = 0;
-      }
-    });
-    if (opCount > 0) batches.push(currentBatch.commit());
-
-    // Clear violations
-    const violationsSnap = await db.collection('violations').get();
-    currentBatch = db.batch();
-    opCount = 0;
-    violationsSnap.forEach(doc => {
-      currentBatch.delete(doc.ref);
-      opCount++;
-      deletedViolations++;
-      if (opCount === 450) {
-        batches.push(currentBatch.commit());
-        currentBatch = db.batch();
-        opCount = 0;
-      }
-    });
-    if (opCount > 0) batches.push(currentBatch.commit());
-
-    await Promise.all(batches);
+    const delAtt = await pool.query('DELETE FROM public.exam_attempts');
+    const delVio = await pool.query('DELETE FROM public.violations');
+    const deletedAttempts = delAtt.rowCount || 0;
+    const deletedViolations = delVio.rowCount || 0;
 
     console.log(`[Admin DB] Cleared ${deletedAttempts} exam attempts and ${deletedViolations} violations.`);
     res.json({
@@ -812,32 +768,13 @@ router.post('/database/clear-violations', verifyToken, async (req, res) => {
   }
 
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-
-    let deletedViolations = 0;
-    const violationsSnap = await db.collection('violations').get();
-    const batches = [];
-    let currentBatch = db.batch();
-    let opCount = 0;
-
-    violationsSnap.forEach(doc => {
-      currentBatch.delete(doc.ref);
-      opCount++;
-      deletedViolations++;
-      if (opCount === 450) {
-        batches.push(currentBatch.commit());
-        currentBatch = db.batch();
-        opCount = 0;
-      }
-    });
-    if (opCount > 0) batches.push(currentBatch.commit());
-
-    await Promise.all(batches);
+    const delVio = await pool.query('DELETE FROM public.violations');
+    const deletedViolations = delVio.rowCount || 0;
 
     console.log(`[Admin DB] Cleared ${deletedViolations} violations.`);
     res.json({
       success: true,
-      message: `Database cleaned: Deleted ${deletedViolations} violation logs from Firebase.`,
+      message: `Database cleaned: Deleted ${deletedViolations} violation logs.`,
       deletedViolations
     });
   } catch (error) {
@@ -853,44 +790,11 @@ router.post('/database/clear-papers', verifyToken, async (req, res) => {
   }
 
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-
-    let deletedPapers = 0;
-    let deletedExams = 0;
-
-    const papersSnap = await db.collection('papers').get();
-    const batches = [];
-    let currentBatch = db.batch();
-    let opCount = 0;
-
-    papersSnap.forEach(doc => {
-      currentBatch.delete(doc.ref);
-      opCount++;
-      deletedPapers++;
-      if (opCount === 450) {
-        batches.push(currentBatch.commit());
-        currentBatch = db.batch();
-        opCount = 0;
-      }
-    });
-    if (opCount > 0) batches.push(currentBatch.commit());
-
-    const examsSnap = await db.collection('exams').get();
-    currentBatch = db.batch();
-    opCount = 0;
-    examsSnap.forEach(doc => {
-      currentBatch.delete(doc.ref);
-      opCount++;
-      deletedExams++;
-      if (opCount === 450) {
-        batches.push(currentBatch.commit());
-        currentBatch = db.batch();
-        opCount = 0;
-      }
-    });
-    if (opCount > 0) batches.push(currentBatch.commit());
-
-    await Promise.all(batches);
+    const delP = await pool.query('DELETE FROM public.papers');
+    const delE = await pool.query('DELETE FROM public.exams');
+    const deletedPapers = delP.rowCount || 0;
+    const deletedExams = delE.rowCount || 0;
+    await invalidateCache('published_papers');
 
     console.log(`[Admin DB] Cleared ${deletedPapers} papers and ${deletedExams} exams.`);
     res.json({
@@ -1112,20 +1016,26 @@ router.get('/audit-logs', verifyToken, async (req, res) => {
   }
 
   try {
-    const limitParam = parseInt(req.query.limit) || 100;
+    const limitParam = parseInt(req.query.limit, 10) || 100;
     const action = req.query.action;
 
-    let query = db.collection('audit_logs');
-    if (action) {
-      query = query.where('action', '==', action);
-    }
-    query = query.orderBy('timestamp', 'desc').limit(limitParam);
+    const lRes = action
+      ? await pool.query('SELECT * FROM public.audit_logs WHERE action = $1 ORDER BY timestamp DESC LIMIT $2', [action, limitParam])
+      : await pool.query('SELECT * FROM public.audit_logs ORDER BY timestamp DESC LIMIT $1', [limitParam]);
 
-    const snapshot = await query.get();
-    const logs = [];
-    snapshot.forEach(doc => {
-      logs.push({ id: doc.id, ...doc.data() });
-    });
+    const logs = lRes.rows.map(r => ({
+      ...(r.raw_data || {}),
+      id: r.id,
+      action: r.action,
+      teacherId: r.teacher_id,
+      teacherEmail: r.teacher_email,
+      teacherName: r.teacher_name,
+      studentId: r.student_id,
+      studentName: r.student_name,
+      subject: r.subject,
+      details: r.details,
+      timestamp: r.timestamp ? new Date(r.timestamp).toISOString() : null
+    }));
 
     res.json({ logs });
   } catch (error) {
@@ -1149,10 +1059,9 @@ router.get('/broadcast-notice', async (req, res) => {
   };
 
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
     const notice = await getOrSetCache('settings:broadcast_notice', 60, async () => {
-      const doc = await db.collection('settings').doc('broadcast_notice').get();
-      return doc.exists ? doc.data() : defaultNotice;
+      const nRes = await pool.query('SELECT raw_data FROM public.settings WHERE doc_id = $1 LIMIT 1', ['broadcast_notice']);
+      return nRes.rows.length > 0 ? nRes.rows[0].raw_data : defaultNotice;
     });
     return res.json(notice || defaultNotice);
   } catch (err) {
@@ -1168,8 +1077,6 @@ router.post('/broadcast-notice', verifyToken, async (req, res) => {
 
   const { active, title, message, severity, targetAudience } = req.body;
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-
     const payload = {
       active: Boolean(active),
       title: String(title || '').trim(),
@@ -1180,18 +1087,21 @@ router.post('/broadcast-notice', verifyToken, async (req, res) => {
       updatedBy: req.user.email || req.user.name || 'Admin'
     };
 
-    await db.collection('settings').doc('broadcast_notice').set(payload, { merge: true });
+    await pool.query(
+      `INSERT INTO public.settings (doc_id, raw_data, updated_at) VALUES ('broadcast_notice', $1, NOW())
+       ON CONFLICT (doc_id) DO UPDATE SET raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [JSON.stringify(payload)]
+    );
     await invalidateCache('settings:broadcast_notice');
 
-    // Also record in audit log
     try {
-      await db.collection('audit_logs').add({
-        timestamp: new Date().toISOString(),
-        action: payload.active ? 'publish_broadcast_notice' : 'disable_broadcast_notice',
-        teacherEmail: req.user.email,
-        teacherName: req.user.name || 'Super Admin',
-        details: payload.active ? `Published notice: "${payload.title}"` : 'Disabled broadcast notice'
-      });
+      const logId = crypto.randomUUID();
+      const details = payload.active ? `Published notice: "${payload.title}"` : 'Disabled broadcast notice';
+      await pool.query(
+        `INSERT INTO public.audit_logs (id, action, teacher_email, teacher_name, details, timestamp, raw_data)
+         VALUES ($1, $2, $3, $4, $5, NOW(), $6)`,
+        [logId, payload.active ? 'publish_broadcast_notice' : 'disable_broadcast_notice', req.user.email, req.user.name || 'Super Admin', details, JSON.stringify({ details })]
+      );
     } catch (_) {}
 
     res.json({ success: true, message: 'Broadcast notice updated successfully.', notice: payload });
@@ -1207,9 +1117,9 @@ router.post('/heal-all-students', verifyToken, async (req, res) => {
   }
 
   try {
-    if (!db || !admin) return res.status(500).json({ error: 'Database or Auth service not initialized.' });
+    if (!admin) return res.status(500).json({ error: 'Auth service not initialized.' });
 
-    const usersSnap = await db.collection('users').get();
+    const usersRes = await pool.query('SELECT * FROM public.users');
     let authUsers = [];
     let nextPageToken;
     do {
@@ -1225,12 +1135,11 @@ router.post('/heal-all-students', verifyToken, async (req, res) => {
     let enabledCount = 0;
     let normalizedProfiles = 0;
 
-    for (const doc of usersSnap.docs) {
-      const data = doc.data();
-      const uid = doc.id;
+    for (const row of usersRes.rows) {
+      const data = mapUserRow(row);
+      const uid = data.uid;
       let cleanEmail = (data.email || '').trim().toLowerCase();
 
-      // Clean alias artifacts
       if (cleanEmail.includes('.1.') || cleanEmail.includes('.exam@') || cleanEmail.includes('.1@')) {
         cleanEmail = cleanEmail.replace('.1.', '.').replace('.exam@', '@').replace('.1@', '@');
       }
@@ -1241,17 +1150,14 @@ router.post('/heal-all-students', verifyToken, async (req, res) => {
         cleanEmail = cleanEmail.replace('.edu.in.edu.in', '.edu.in');
       }
 
-      let firestoreUpdates = {};
-      if (data.email !== cleanEmail) firestoreUpdates.email = cleanEmail;
-      if (data.originalEmail) firestoreUpdates.originalEmail = admin.firestore.FieldValue.delete();
-      if (data.emailVerified !== true) firestoreUpdates.emailVerified = true;
-      if (data.suspended === true) {
-        firestoreUpdates.suspended = false;
-        firestoreUpdates.suspendedAt = null;
-      }
-
-      if (Object.keys(firestoreUpdates).length > 0) {
-        await db.collection('users').doc(uid).update(firestoreUpdates);
+      if (data.email !== cleanEmail || !data.emailVerified || data.suspended) {
+        await pool.query(
+          `UPDATE public.users
+           SET email = $2, email_verified = true, suspended = false, suspended_at = NULL, updated_at = NOW()
+           WHERE uid = $1`,
+          [uid, cleanEmail]
+        );
+        await invalidateCache(`user_profile:${uid}`);
         normalizedProfiles++;
       }
 
@@ -1272,34 +1178,21 @@ router.post('/heal-all-students', verifyToken, async (req, res) => {
       }
     }
 
-    // Recover stuck attempts
-    const stuckSnap = await db.collection('exam_attempts')
-      .where('status', 'in', ['blocked_pending_review', 'exited_on_violation'])
-      .get();
+    const recRes = await pool.query(
+      `UPDATE public.exam_attempts
+       SET status = 'started', warnings = 0, updated_at = NOW()
+       WHERE status IN ('blocked_pending_review', 'exited_on_violation')`
+    );
+    const recoveredAttempts = recRes.rowCount || 0;
 
-    let recoveredAttempts = 0;
-    if (!stuckSnap.empty) {
-      const batch = db.batch();
-      stuckSnap.forEach(attDoc => {
-        batch.update(attDoc.ref, {
-          status: 'started',
-          warnings: 0,
-          lastHealedAt: new Date().toISOString()
-        });
-        recoveredAttempts++;
-      });
-      await batch.commit();
-    }
-
-    // Audit log
     try {
-      await db.collection('audit_logs').add({
-        timestamp: new Date().toISOString(),
-        action: 'admin_triggered_heal_all_students',
-        teacherEmail: req.user.email,
-        teacherName: req.user.name || 'Faculty/Admin',
-        details: `Mass healed student accounts: verified ${verifiedCount} auth accounts, enabled ${enabledCount} disabled accounts, updated ${normalizedProfiles} Firestore profiles, and unblocked ${recoveredAttempts} stuck exam attempts.`
-      });
+      const logId = crypto.randomUUID();
+      const details = `Mass healed student accounts: verified ${verifiedCount} auth accounts, enabled ${enabledCount} disabled accounts, updated ${normalizedProfiles} PostgreSQL profiles, and unblocked ${recoveredAttempts} stuck exam attempts.`;
+      await pool.query(
+        `INSERT INTO public.audit_logs (id, action, teacher_email, teacher_name, details, timestamp, raw_data)
+         VALUES ($1, 'admin_triggered_heal_all_students', $2, $3, $4, NOW(), $5)`,
+        [logId, req.user.email, req.user.name || 'Faculty/Admin', details, JSON.stringify({ details })]
+      );
     } catch (_) {}
 
     res.json({
@@ -1334,8 +1227,6 @@ router.post('/maintenance', verifyToken, async (req, res) => {
 
   const { enabled, message, estimatedEndTime } = req.body;
   try {
-    if (!db) return res.status(500).json({ error: 'Database not connected' });
-
     const payload = {
       enabled: Boolean(enabled),
       message: String(message || 'System upgrade in progress. Regular services will resume shortly.').trim(),
@@ -1344,23 +1235,25 @@ router.post('/maintenance', verifyToken, async (req, res) => {
       updatedBy: req.user.email || req.user.name || 'Admin'
     };
 
-    await db.collection('settings').doc('system_maintenance').set(payload, { merge: true });
+    await pool.query(
+      `INSERT INTO public.settings (doc_id, raw_data, updated_at) VALUES ('system_maintenance', $1, NOW())
+       ON CONFLICT (doc_id) DO UPDATE SET raw_data = EXCLUDED.raw_data, updated_at = NOW()`,
+      [JSON.stringify(payload)]
+    );
 
-    // Instantly update in-memory cache
     const { setMaintenanceCache } = require('../middleware/maintenance');
     setMaintenanceCache(payload);
 
-    // Audit log
     try {
-      await db.collection('audit_logs').add({
-        timestamp: new Date().toISOString(),
-        action: payload.enabled ? 'enable_maintenance_mode' : 'disable_maintenance_mode',
-        teacherEmail: req.user.email,
-        teacherName: req.user.name || 'Super Admin',
-        details: payload.enabled 
-          ? `Activated Maintenance Mode: Faculty & Students blocked. Message: "${payload.message}"` 
-          : 'Deactivated Maintenance Mode: System restored to normal operations for all users.'
-      });
+      const logId = crypto.randomUUID();
+      const details = payload.enabled
+        ? `Activated Maintenance Mode: Faculty & Students blocked. Message: "${payload.message}"`
+        : 'Deactivated Maintenance Mode: System restored to normal operations for all users.';
+      await pool.query(
+        `INSERT INTO public.audit_logs (id, action, teacher_email, teacher_name, details, timestamp, raw_data)
+         VALUES ($1, $2, $3, $4, $5, NOW(), $6)`,
+        [logId, payload.enabled ? 'enable_maintenance_mode' : 'disable_maintenance_mode', req.user.email, req.user.name || 'Super Admin', details, JSON.stringify({ details })]
+      );
     } catch (_) {}
 
     res.json({
