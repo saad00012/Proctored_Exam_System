@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../firebase');
 const { verifyToken, isAdminOrTeacher } = require('../middleware/auth');
+const { recordBackendOp } = require('../middleware/telemetry');
 
 // 1. Teacher: Override blocked student session
 router.post('/override', verifyToken, async (req, res) => {
@@ -70,6 +71,8 @@ router.post('/override', verifyToken, async (req, res) => {
       ...(overrideMinutes ? { overrideMinutes: parseInt(overrideMinutes) } : {}),
       timestamp: new Date().toISOString()
     });
+    recordBackendOp(req, 'write', 'exam_attempts', 1).catch(() => {});
+    recordBackendOp(req, 'write', 'audit_logs', 1).catch(() => {});
 
     res.json({
       message: 'Access granted successfully',
@@ -112,6 +115,8 @@ router.post('/deny', verifyToken, async (req, res) => {
       paperId,
       timestamp: new Date().toISOString()
     });
+    recordBackendOp(req, 'write', 'exam_attempts', 1).catch(() => {});
+    recordBackendOp(req, 'write', 'audit_logs', 1).catch(() => {});
 
     res.json({
       message: 'Override denied, malpractice confirmed.'

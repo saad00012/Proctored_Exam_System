@@ -3,6 +3,7 @@ const router = express.Router();
 const { db } = require('../firebase');
 const { verifyToken } = require('../middleware/auth');
 const { getOrSetCache, invalidateCache } = require('../redis');
+const { recordBackendOp } = require('../middleware/telemetry');
 
 // In-memory paper duration cache (TTL: 60s) to minimize Firestore reads under heavy load
 const paperDurationCache = new Map();
@@ -88,6 +89,7 @@ router.post('/start-exam', verifyToken, async (req, res) => {
       return res.status(404).json({ error: 'Exam paper not found.' });
     }
     let paperObj = paperDoc.data();
+    recordBackendOp(req, 'read', 'papers', 1).catch(() => {});
     const paperDepartment = paperObj.department;
     let paperTitle = paperObj.title;
     const paperSubject = paperObj.subject || paperObj.title || '';
@@ -177,18 +179,22 @@ const parseScheduleDate = (dateStr) => {
     attemptsSnapshot.forEach(doc => {
       priorAttempts.push({ id: doc.id, ...doc.data() });
     });
+    recordBackendOp(req, 'read', 'exam_attempts', attemptsSnapshot.size || 1).catch(() => {});
 
     // Batch pre-fetch all paper metadata for prior attempts to eliminate N+1 Firestore queries
     const paperMetaMap = {};
     if (priorAttempts.length > 0) {
       const uniquePaperIds = [...new Set(priorAttempts.map(a => a.paperId))];
-      const paperDocs = await Promise.all(
-        uniquePaperIds.map(id => db.collection('papers').doc(id).get())
+      const paperDataList = await Promise.all(
+        uniquePaperIds.map(id => getOrSetCache(`paper_meta:${id}`, 600, async () => {
+          const doc = await db.collection('papers').doc(id).get();
+          return doc.exists ? doc.data() : null;
+        }))
       );
-      paperDocs.forEach(doc => {
-        if (doc.exists) {
-          const data = doc.data();
-          paperMetaMap[doc.id] = {
+      uniquePaperIds.forEach((id, idx) => {
+        const data = paperDataList[idx];
+        if (data) {
+          paperMetaMap[id] = {
             subject: data.subject || data.title || '',
             examId: data.examId || ''
           };
@@ -904,20 +910,25 @@ router.get('/student/results', verifyToken, async (req, res) => {
       let semester = attempt.semester || 'N/A';
       let passingPercentage = 40;
       
-      const paperDoc = await db.collection('papers').doc(attempt.paperId).get();
-      if (paperDoc.exists) {
-        const paperData = paperDoc.data();
-        paperTitle = paperData.title;
-        subject = paperData.subject || paperData.title;
+      const paperData = await getOrSetCache(`paper_meta:${attempt.paperId}`, 600, async () => {
+        const pDoc = await db.collection('papers').doc(attempt.paperId).get();
+        return pDoc.exists ? pDoc.data() : null;
+      });
+      if (paperData) {
+        paperTitle = paperData.title || 'Unknown Paper';
+        subject = paperData.subject || paperData.title || 'Unknown Subject';
         if (paperData.department) department = paperData.department;
         if (paperData.semester) semester = paperData.semester;
         if (Number(paperData.passingPercentage) > 0) passingPercentage = Number(paperData.passingPercentage);
 
         if (paperData.examId) {
           try {
-            const examDoc = await db.collection('exams').doc(paperData.examId).get();
-            if (examDoc.exists && examDoc.data().name) {
-              paperTitle = examDoc.data().name;
+            const examData = await getOrSetCache(`exam_meta:${paperData.examId}`, 600, async () => {
+              const eDoc = await db.collection('exams').doc(paperData.examId).get();
+              return eDoc.exists ? eDoc.data() : null;
+            });
+            if (examData && examData.name) {
+              paperTitle = examData.name;
             }
           } catch (e) {}
         }

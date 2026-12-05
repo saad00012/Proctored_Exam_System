@@ -634,10 +634,12 @@ function ExamHistory({ user }) {
   const conductedExams = Array.from(subjectsMap.values()).map(examGrp => {
     const paperIds = examGrp.papers.map(p => p.id);
     
-    // Find all attempts associated with this exam's papers (from Supabase persistent cache if in archive mode, or live attempts)
-    const examAttempts = (activeDataSource === 'supabase' && archiveParticipantsCache && archiveParticipantsCache[examGrp.id])
-      ? archiveParticipantsCache[examGrp.id]
-      : attempts.filter(a => paperIds.includes(a.paperId) || (a.examId && a.examId === examGrp.id));
+    // Find all attempts associated with this exam's papers (check Supabase cache first if present, then live attempts)
+    const cachedArchiveAtts = archiveParticipantsCache && archiveParticipantsCache[examGrp.id];
+    const liveExamAtts = attempts.filter(a => paperIds.includes(a.paperId) || (a.examId && a.examId === examGrp.id));
+    const examAttempts = (cachedArchiveAtts && cachedArchiveAtts.length > 0)
+      ? cachedArchiveAtts
+      : (liveExamAtts.length > 0 ? liveExamAtts : (cachedArchiveAtts || []));
     
     // Consolidate raw attempts into exactly 1 participant record per unique student
     const participants = consolidateParticipantsList(examAttempts, examGrp);
@@ -798,12 +800,12 @@ function ExamHistory({ user }) {
   const handleExportCSV = async (exam) => {
     let participantsToExport = exam.participants;
     if (!participantsToExport || participantsToExport.length === 0) {
-      if (activeDataSource === 'supabase') {
-        const atts = await fetchSupabaseParticipants(exam.id);
+      const atts = await fetchSupabaseParticipants(exam.id);
+      if (atts && atts.length > 0) {
         participantsToExport = consolidateParticipantsList(atts, exam);
       } else {
         const paperIds = new Set(exam.papers.map(p => p.id));
-        const examAtts = attempts.filter(a => paperIds.has(a.paperId));
+        const examAtts = attempts.filter(a => paperIds.has(a.paperId) || (a.examId && a.examId === exam.id));
         participantsToExport = consolidateParticipantsList(examAtts, exam);
       }
     }

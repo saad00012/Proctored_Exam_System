@@ -2,16 +2,24 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../firebase');
 const { verifyToken } = require('../middleware/auth');
+const { getOrSetCache, invalidateCache } = require('../redis');
+const { recordBackendOp } = require('../middleware/telemetry');
 
 // Endpoint to list all published papers
 router.get('/papers', verifyToken, async (req, res) => {
   try {
     let papersList = [];
     if (db) {
-      let queryRef = db.collection('papers').where('status', '==', 'published');
-      const snap = await queryRef.get();
-      snap.forEach(doc => {
-        const data = doc.data();
+      const rawPublishedPapers = await getOrSetCache('published_papers', 30, async () => {
+        const snap = await db.collection('papers').where('status', '==', 'published').get();
+        recordBackendOp(req, 'read', 'papers', snap.size || 1).catch(() => {});
+        const list = [];
+        snap.forEach(d => list.push({ id: d.id, ...d.data() }));
+        return list;
+      }) || [];
+
+      rawPublishedPapers.forEach(paper => {
+        const data = paper;
         if (req.user.role === 'student') {
           const studentDept = req.user.department || '';
           const paperDepts = Array.isArray(data.departments) && data.departments.length > 0
@@ -34,7 +42,7 @@ router.get('/papers', verifyToken, async (req, res) => {
             if (!matches) return;
           }
         }
-        papersList.push({ id: doc.id, ...data });
+        papersList.push(data);
       });
     }
 

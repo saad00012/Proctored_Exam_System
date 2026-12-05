@@ -1,5 +1,6 @@
 const { db } = require('../firebase');
 const pool = require('../supabase');
+const { recordSystemOp } = require('../middleware/telemetry');
 
 /**
  * Executes a full weekly archival of historical attempts and violations into Supabase PostgreSQL,
@@ -40,6 +41,9 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
   violationsSnap.forEach(doc => {
     eligibleViolations.push({ id: doc.id, ...doc.data() });
   });
+
+  recordSystemOp('weeklyBackupService', 'read', 'exam_attempts', attemptsSnap.size || 1).catch(() => {});
+  recordSystemOp('weeklyBackupService', 'read', 'violations', violationsSnap.size || 1).catch(() => {});
 
   if (dryRun) {
     return {
@@ -268,6 +272,13 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
     deletedViolationsCount += chunk.length;
   }
 
+  if (deletedAttemptsCount > 0) {
+    recordSystemOp('weeklyBackupService', 'delete', 'exam_attempts', deletedAttemptsCount).catch(() => {});
+  }
+  if (deletedViolationsCount > 0) {
+    recordSystemOp('weeklyBackupService', 'delete', 'violations', deletedViolationsCount).catch(() => {});
+  }
+
   // 5. Record Audit Log in Firestore
   try {
     await db.collection('audit_logs').add({
@@ -282,6 +293,7 @@ async function runWeeklyBackupAndPrune({ retentionDays = 7, dryRun = false, trig
       deletedViolationsCount,
       details: `Weekly Archival: Archived & pruned ${deletedAttemptsCount} attempts and ${deletedViolationsCount} violations older than ${retentionDays} days into Supabase.`
     });
+    recordSystemOp('weeklyBackupService', 'write', 'audit_logs', 1).catch(() => {});
   } catch (logErr) {
     console.warn('[Weekly Archival] Could not record audit log:', logErr.message);
   }

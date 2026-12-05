@@ -1,4 +1,5 @@
 const { db, admin } = require('../firebase');
+const { recordSystemOp } = require('../middleware/telemetry');
 
 // In-memory cache for questions during auto-submission (TTL: 10 minutes)
 const paperQuestionsCache = new Map();
@@ -10,6 +11,7 @@ async function getCachedQuestions(paperId) {
     return cached.questions;
   }
   const qSnap = await db.collection('questions').where('paperId', '==', paperId).get();
+  recordSystemOp('sweepService', 'read', 'questions', qSnap.size || 1).catch(() => {});
   const list = [];
   qSnap.forEach(qDoc => {
     list.push({ id: qDoc.id, ...qDoc.data() });
@@ -31,6 +33,8 @@ function startSweepService(intervalMs = 180000) {
       const activeAttemptsSnapshot = await db.collection('exam_attempts')
         .where('status', '==', 'started')
         .get();
+
+      recordSystemOp('sweepService', 'read', 'exam_attempts', activeAttemptsSnapshot.size || 1).catch(() => {});
 
       if (activeAttemptsSnapshot.empty) return;
 
@@ -100,6 +104,7 @@ function startSweepService(intervalMs = 180000) {
 
           if (count % 450 === 0) {
             await batch.commit();
+            recordSystemOp('sweepService', 'write', 'exam_attempts', 450).catch(() => {});
             batch = db.batch();
           }
         }
@@ -107,6 +112,7 @@ function startSweepService(intervalMs = 180000) {
 
       if (count > 0 && count % 450 !== 0) {
         await batch.commit();
+        recordSystemOp('sweepService', 'write', 'exam_attempts', count % 450).catch(() => {});
         console.log(`✅ [Auto-Sweep] Auto-submitted and graded ${count} expired exam sessions.`);
       }
     } catch (err) {
@@ -126,10 +132,13 @@ function startSweepService(intervalMs = 180000) {
         .limit(25)
         .get();
 
+      recordSystemOp('autoHealer', 'read', 'users', unverifiedSnap.size || 1).catch(() => {});
+
       if (!unverifiedSnap.empty) {
         for (const uDoc of unverifiedSnap.docs) {
           try {
             await uDoc.ref.update({ emailVerified: true });
+            recordSystemOp('autoHealer', 'write', 'users', 1).catch(() => {});
             await admin.auth().updateUser(uDoc.id, { emailVerified: true, disabled: false }).catch(() => {});
             console.log(`🛡️ [Auto-Healer] Verified student account: ${uDoc.data().email || uDoc.id}`);
           } catch (_) {}
@@ -141,6 +150,8 @@ function startSweepService(intervalMs = 180000) {
         .where('status', 'in', ['blocked_pending_review', 'exited_on_violation'])
         .limit(20)
         .get();
+
+      recordSystemOp('autoHealer', 'read', 'exam_attempts', stuckAttemptsSnap.size || 1).catch(() => {});
 
       if (!stuckAttemptsSnap.empty) {
         const batch = db.batch();

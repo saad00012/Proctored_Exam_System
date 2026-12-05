@@ -19,6 +19,8 @@ import AppDownload from './components/AppDownload';
 import BroadcastNotice from './components/BroadcastNotice';
 import ArchiveVault from './components/ArchiveVault';
 import ResourceAnalytics from './components/ResourceAnalytics';
+import OverviewTab from './components/OverviewTab';
+import AdminControlHub from './components/AdminControlHub';
 import API_BASE_URL from './config';
 import { parseApiResponse } from './utils/api';
 import { setTelemetryActiveTab } from './utils/telemetry';

@@ -85,6 +85,52 @@ const adminLimiter = rateLimit({
 app.use(generalLimiter);
 app.use('/admin', adminLimiter);
 
+// ── Route-Level Telemetry Attribution Middleware ──────────────────────────────
+// Records which authenticated user triggered which backend route.
+// Excludes telemetry routes themselves (avoid infinite loop).
+// Cost: 0 Firebase reads. Data stored in Redis.
+const { recordBackendOp: _recordRouteOp } = require('./middleware/telemetry');
+app.use((req, res, next) => {
+  // Only track authenticated routes (req.user populated by verifyToken)
+  res.on('finish', () => {
+    if (req.path.includes('/telemetry/')) return; // Skip telemetry self-reporting
+
+    let userReq = req;
+    if (!req.user) {
+      if (req.path === '/register-check') {
+        userReq = {
+          user: {
+            uid: 'anonymous_registration',
+            email: req.body?.email || 'unregistered@student',
+            role: 'guest',
+            name: 'Registration Check'
+          }
+        };
+      } else {
+        return; // Skip health checks and static pings
+      }
+    }
+
+    // Map path to a logical collection name for attribution
+    const path = req.path;
+    let collection = 'api';
+    if (path.includes('start-exam') || path.includes('heartbeat') || path.includes('auto-submit')) collection = 'exam_session';
+    else if (path.includes('violation')) collection = 'violations';
+    else if (path.includes('papers')) collection = 'papers';
+    else if (path.includes('users') || path.includes('register-check')) collection = 'users';
+    else if (path.includes('archive')) collection = 'archive';
+    else if (path.includes('audit')) collection = 'audit_logs';
+    else if (path.includes('broadcast')) collection = 'settings';
+
+    const method = req.method;
+    const op = method === 'GET' ? 'read' : method === 'DELETE' ? 'delete' : 'write';
+
+    // Fire-and-forget (never block the response)
+    _recordRouteOp(userReq, op, collection, 1).catch(() => {});
+  });
+  next();
+});
+
 // Mount Routes
 app.use('/', authRoutes);
 app.use('/', examRoutes);
@@ -105,6 +151,8 @@ startSweepService(180000);
 
 // Start Automated Weekly Archival Service
 startWeeklyBackupService();
+
+
 
 
 

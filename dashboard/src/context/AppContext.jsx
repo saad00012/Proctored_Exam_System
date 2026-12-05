@@ -3,7 +3,7 @@ import { collection, doc, getDoc, setDoc, onSnapshot, query, where, getDocs } fr
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { db, auth } from '../firebase';
 import API_BASE_URL from '../config';
-import { trackDocumentReads, setTelemetryUser } from '../utils/telemetry';
+import { trackDocumentReads, setTelemetryUser, setTelemetryAuthToken } from '../utils/telemetry';
 
 const AppContext = createContext(null);
 
@@ -105,8 +105,12 @@ export function AppProvider({ children }) {
   const [archiveParticipantsCache, setArchiveParticipantsCache] = useState({});
   const [isSupabaseLoading, setIsSupabaseLoading] = useState(false);
   const [hasSupabaseLoaded, setHasSupabaseLoaded] = useState(false);
+  const archiveLoadingRef = useRef(false);
+  const hasAttemptedArchiveLoad = useRef(false);
 
   const loadSupabaseArchiveData = useCallback(async () => {
+    if (archiveLoadingRef.current) return;
+    archiveLoadingRef.current = true;
     setIsSupabaseLoading(true);
     try {
       const token = await getAuthToken();
@@ -130,11 +134,12 @@ export function AppProvider({ children }) {
           setSupabasePapers(eData.papers);
         }
       }
-      setHasSupabaseLoaded(true);
     } catch (e) {
       console.warn('Error loading Supabase archive data in AppContext:', e);
     } finally {
+      setHasSupabaseLoaded(true);
       setIsSupabaseLoading(false);
+      archiveLoadingRef.current = false;
     }
   }, [getAuthToken]);
 
@@ -147,10 +152,11 @@ export function AppProvider({ children }) {
   }, [loadSupabaseArchiveData]);
 
   useEffect(() => {
-    if (activeDataSource === 'supabase' && (!hasSupabaseLoaded || supabaseExams.length === 0) && !isSupabaseLoading && user) {
+    if (activeDataSource === 'supabase' && !hasAttemptedArchiveLoad.current && user) {
+      hasAttemptedArchiveLoad.current = true;
       loadSupabaseArchiveData();
     }
-  }, [activeDataSource, hasSupabaseLoaded, supabaseExams.length, isSupabaseLoading, user, loadSupabaseArchiveData]);
+  }, [activeDataSource, user, loadSupabaseArchiveData]);
 
   // Dynamic Department Actions
   const addDepartment = useCallback(async (deptName) => {
@@ -351,6 +357,7 @@ export function AppProvider({ children }) {
         };
         setUser(activeUserObj);
         setTelemetryUser(activeUserObj, finalRole);
+        setTelemetryAuthToken(token); // Inject auth token so telemetry events can be authenticated
       } else {
         setUser(null);
       }
@@ -557,11 +564,11 @@ export function AppProvider({ children }) {
     if (!db) return [];
     setIsHistoryLoading(true);
     try {
-      // 2-day cutoff (48 hours) — protects Firestore read quota; older exams remain safely in Supabase Archive
-      const cutoff48h = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      // 7-day cutoff (168 hours) — ensures Monday morning dashboard queries cleanly capture Friday, Saturday, and Sunday exams
+      const cutoff7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
       const attemptsQuery = query(
         collection(db, 'exam_attempts'),
-        where('startedAt', '>=', cutoff48h)
+        where('startedAt', '>=', cutoff7d)
       );
 
       const snap = await getDocs(attemptsQuery);
@@ -595,8 +602,10 @@ export function AppProvider({ children }) {
   }, [activeDataSource, refreshPapers, refreshExams]);
 
   // Initial load of static collections once when user logs in
+  const hasLoadedStaticDataRef = useRef(false);
   useEffect(() => {
-    if (!db || !user) return;
+    if (!db || !user?.uid || hasLoadedStaticDataRef.current) return;
+    hasLoadedStaticDataRef.current = true;
     refreshAllStaticData();
 
     // Fetch allowed domains once
@@ -609,13 +618,13 @@ export function AppProvider({ children }) {
       });
       if (domains.length > 0) setAllowedDomains(domains);
     }).catch(err => console.error('Error fetching allowed_domains:', err));
-  }, [user, refreshAllStaticData]);
+  }, [user?.uid, refreshAllStaticData]);
 
   // ─────────────────────────────────────────────────────────────────────────────
   // SOLUTION A: DATE-SCOPED LIVE ATTEMPTS LISTENER (Today / Rolling 24 Hours Only)
   // ─────────────────────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!db || !user || !isLiveSyncActive) return;
+    if (!db || !user?.uid || !isLiveSyncActive) return;
 
     // Rolling 24-hour cutoff — captures any ongoing exam without loading past months
     const cutoffDate = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
@@ -638,16 +647,16 @@ export function AppProvider({ children }) {
       });
 
       setAttempts(prev => {
-        const cutoff48hMs = Date.now() - (48 * 60 * 60 * 1000);
+        const cutoff7dMs = Date.now() - (7 * 24 * 60 * 60 * 1000);
         // If history is not yet populated, use live list
         if (prev.length === 0) return liveList;
 
         const liveMap = new Map(liveList.map(item => [item.id, item]));
-        // Keep only records within 48 hours
+        // Keep records within 7 days
         const updated = prev
           .filter(oldItem => {
             const t = new Date(oldItem.startedAt || oldItem.submittedAt || 0).getTime();
-            return !t || t >= cutoff48hMs;
+            return !t || t >= cutoff7dMs;
           })
           .map(oldItem => liveMap.has(oldItem.id) ? liveMap.get(oldItem.id) : oldItem);
 
@@ -660,11 +669,13 @@ export function AppProvider({ children }) {
     }, (err) => console.error('Error syncing 24h exam_attempts in AppContext:', err));
 
     return () => unsubAttempts();
-  }, [user, isLiveSyncActive]);
+  }, [user?.uid, isLiveSyncActive]);
 
   // Global Policies loader
+  const hasLoadedPoliciesRef = useRef(false);
   useEffect(() => {
-    if (!user) return;
+    if (!user?.uid || hasLoadedPoliciesRef.current) return;
+    hasLoadedPoliciesRef.current = true;
     const loadConfig = async () => {
       try {
         const token = await getAuthToken();
@@ -680,7 +691,7 @@ export function AppProvider({ children }) {
       }
     };
     loadConfig();
-  }, [user, getAuthToken]);
+  }, [user?.uid, getAuthToken]);
 
   const value = useMemo(() => ({
     user,

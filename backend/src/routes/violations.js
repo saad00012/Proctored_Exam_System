@@ -3,6 +3,7 @@ const router = express.Router();
 const { db } = require('../firebase');
 const { verifyToken, isTeacherOrAdmin } = require('../middleware/auth');
 const { getOrSetCache } = require('../redis');
+const { recordBackendOp } = require('../middleware/telemetry');
 
 // 1. Report Violation
 router.post('/report-violation', verifyToken, async (req, res) => {
@@ -126,6 +127,8 @@ router.post('/report-violation', verifyToken, async (req, res) => {
     };
 
     await db.collection('violations').add(violationRecord);
+    recordBackendOp(req, 'write', 'violations', 1).catch(() => {});
+    recordBackendOp(req, 'write', 'exam_attempts', 1).catch(() => {});
 
     res.json({
       message: 'Violation recorded',

@@ -1,12 +1,28 @@
-import { doc, setDoc, increment } from 'firebase/firestore';
-import { db } from '../firebase';
+/**
+ * Dashboard Telemetry Utility  — Zero-Firebase-Read Architecture
+ * ================================================================
+ * Tracks all dashboard Firestore reads/writes in-memory and reports
+ * them to the backend via POST /admin/telemetry/event (not Firestore).
+ * 
+ * WHY: Sending telemetry TO Firestore costs Firebase reads to view.
+ *      Sending to our backend → stored in Redis → costs 0 Firebase reads.
+ * 
+ * BACKWARD COMPATIBILITY:
+ * - All previously exported functions still exist with same signatures.
+ * - `flushTelemetryToFirestore` now POSTs to backend (name kept for compat).
+ * - `getLocalSessionMetrics` still works for real-time local badge.
+ */
 
-// In-memory session tracking for current client
+import API_BASE_URL from '../config';
+
+// ─── Session State ────────────────────────────────────────────────────────────
+
 const sessionMetrics = {
   activeTab: 'overview',
   userEmail: 'anonymous',
   userName: 'Anonymous',
   userRole: 'faculty',
+  authToken: null,         // Firebase ID token for authenticating the report
   tabReads: {
     overview: 0,
     live: 0,
@@ -19,68 +35,129 @@ const sessionMetrics = {
     maintenance: 0,
     auditlog: 0,
     broadcast: 0,
-    archive: 0
+    archive: 0,
+    analytics: 0,
   },
   totalReads: 0,
-  lastSyncAt: Date.now()
+  totalWrites: 0,
+  totalDeletes: 0,
+  lastSyncAt: Date.now(),
 };
 
-// Queue for buffered sync to prevent write spam
-let pendingWrites = {
+// Pending buffer (batched every 15 seconds for responsiveness, not 60s)
+let pendingBuffer = {
   readsToAdd: 0,
-  tabBreakdown: {}
+  writesToAdd: 0,
+  deletesToAdd: 0,
+  tabBreakdown: {},     // { tabName: { reads, writes, deletes } }
 };
+
 let syncTimer = null;
+let isFlushing = false;
+
+// ─── Configuration ────────────────────────────────────────────────────────────
 
 /**
- * Configure user info for the telemetry session
+ * Set authenticated user info and auth token for telemetry reporting.
+ * Call this once after login (AppContext already calls this via setTelemetryUser).
  */
 export function setTelemetryUser(user, role) {
   if (!user) return;
   sessionMetrics.userEmail = user.email || user.uid || 'unknown';
-  sessionMetrics.userName = user.name || (user.email ? user.email.split('@')[0] : 'User');
+  sessionMetrics.userName = user.name || user.displayName || (user.email ? user.email.split('@')[0] : 'User');
   sessionMetrics.userRole = role || 'faculty';
 }
 
 /**
- * Update the active tab currently being viewed
+ * Inject the Firebase ID token so telemetry reports can be authenticated.
+ * Call this after getAuthToken() resolves in AppContext.
  */
-export function setTelemetryActiveTab(tabName) {
-  if (tabName) {
-    sessionMetrics.activeTab = tabName;
-  }
+export function setTelemetryAuthToken(token) {
+  sessionMetrics.authToken = token;
 }
 
 /**
- * Record document reads and attribute them to the current user and active tab
- * @param {number} count Number of documents read
- * @param {string} [customTab] Optional override for tab attribution
+ * Update the active tab for attribution.
+ */
+export function setTelemetryActiveTab(tabName) {
+  if (tabName) sessionMetrics.activeTab = tabName;
+}
+
+// ─── Tracking Functions ───────────────────────────────────────────────────────
+
+/**
+ * Track Firestore document READS and attribute to current tab.
+ * Drop-in replacement for the old API — same signature.
+ * @param {number} count       - Number of documents read
+ * @param {string} [customTab] - Override tab attribution
  */
 export function trackDocumentReads(count = 1, customTab = null) {
   if (!count || count <= 0) return;
   const tab = customTab || sessionMetrics.activeTab || 'overview';
 
-  // 1. Update in-memory session stats
   sessionMetrics.totalReads += count;
   sessionMetrics.tabReads[tab] = (sessionMetrics.tabReads[tab] || 0) + count;
 
-  // 2. Buffer for Firestore telemetry sync
-  pendingWrites.readsToAdd += count;
-  pendingWrites.tabBreakdown[tab] = (pendingWrites.tabBreakdown[tab] || 0) + count;
+  pendingBuffer.readsToAdd += count;
+  if (!pendingBuffer.tabBreakdown[tab]) pendingBuffer.tabBreakdown[tab] = { reads: 0, writes: 0, deletes: 0 };
+  pendingBuffer.tabBreakdown[tab].reads += count;
 
-  // Debounce syncing to Firestore: batch every 20 seconds or when buffer > 150 reads
-  if (pendingWrites.readsToAdd >= 150) {
-    flushTelemetryToFirestore();
-  } else if (!syncTimer) {
+  scheduleBatchFlush();
+}
+
+/**
+ * Track Firestore WRITE operations (setDoc, updateDoc, addDoc).
+ * @param {number} count - Number of documents written
+ * @param {string} [customTab]
+ */
+export function trackDocumentWrites(count = 1, customTab = null) {
+  if (!count || count <= 0) return;
+  const tab = customTab || sessionMetrics.activeTab || 'overview';
+
+  sessionMetrics.totalWrites += count;
+
+  pendingBuffer.writesToAdd += count;
+  if (!pendingBuffer.tabBreakdown[tab]) pendingBuffer.tabBreakdown[tab] = { reads: 0, writes: 0, deletes: 0 };
+  pendingBuffer.tabBreakdown[tab].writes += count;
+
+  scheduleBatchFlush();
+}
+
+/**
+ * Track Firestore DELETE operations.
+ * @param {number} count - Number of documents deleted
+ * @param {string} [customTab]
+ */
+export function trackDocumentDeletes(count = 1, customTab = null) {
+  if (!count || count <= 0) return;
+  const tab = customTab || sessionMetrics.activeTab || 'overview';
+
+  sessionMetrics.totalDeletes += count;
+
+  pendingBuffer.deletesToAdd += count;
+  if (!pendingBuffer.tabBreakdown[tab]) pendingBuffer.tabBreakdown[tab] = { reads: 0, writes: 0, deletes: 0 };
+  pendingBuffer.tabBreakdown[tab].deletes += count;
+
+  scheduleBatchFlush();
+}
+
+// ─── Flush / Sync ─────────────────────────────────────────────────────────────
+
+function scheduleBatchFlush() {
+  if (!syncTimer) {
+    // Flush after 15 seconds of inactivity (more responsive than 60s)
     syncTimer = setTimeout(() => {
-      flushTelemetryToFirestore();
-    }, 20000);
+      flushTelemetryToFirestore().catch(() => {});
+    }, 15000);
   }
 }
 
 /**
- * Flushes telemetry data to Firestore collection `usage_telemetry`
- * Document ID format: `YYYY-MM-DD` (one daily doc, with faculty sub-fields or map)
+ * Send buffered telemetry events to backend via POST /admin/telemetry/event.
+ * Name kept as "flushTelemetryToFirestore" for backward compatibility with
+ * components that import and call this directly (ResourceAnalytics.jsx).
+ * 
+ * Cost: 0 Firebase reads. Data stored in Redis on backend.
  */
 export async function flushTelemetryToFirestore() {
   if (syncTimer) {
@@ -88,64 +165,120 @@ export async function flushTelemetryToFirestore() {
     syncTimer = null;
   }
 
-  if (pendingWrites.readsToAdd === 0 || !db) return;
+  const totalOps = pendingBuffer.readsToAdd + pendingBuffer.writesToAdd + pendingBuffer.deletesToAdd;
+  if (totalOps === 0) return;
+  if (isFlushing) return; // Prevent double-flush
 
-  const readsToCommit = pendingWrites.readsToAdd;
-  const breakdownToCommit = { ...pendingWrites.tabBreakdown };
-  pendingWrites.readsToAdd = 0;
-  pendingWrites.tabBreakdown = {};
+  isFlushing = true;
+
+  // Snapshot and clear buffer
+  const reads = pendingBuffer.readsToAdd;
+  const writes = pendingBuffer.writesToAdd;
+  const deletes = pendingBuffer.deletesToAdd;
+  const tabSnapshot = { ...pendingBuffer.tabBreakdown };
+
+  pendingBuffer.readsToAdd = 0;
+  pendingBuffer.writesToAdd = 0;
+  pendingBuffer.deletesToAdd = 0;
+  pendingBuffer.tabBreakdown = {};
 
   try {
-    const today = new Date().toISOString().split('T')[0]; // e.g. "2026-10-31"
-    const telemetryDocRef = doc(db, 'usage_telemetry', today);
-
-    // Sanitize email key for Firestore field path (replace dots, @ and special chars with underscores)
-    const rawEmail = sessionMetrics.userEmail || 'unknown';
-    const sanitizedEmail = rawEmail.replace(/[@.]/g, '_');
-
-    // Build atomic increment updates
-    const updates = {
-      date: today,
-      lastUpdated: new Date().toISOString(),
-      totalSystemReads: increment(readsToCommit),
-      [`users.${sanitizedEmail}.name`]: sessionMetrics.userName,
-      [`users.${sanitizedEmail}.email`]: sessionMetrics.userEmail,
-      [`users.${sanitizedEmail}.role`]: sessionMetrics.userRole,
-      [`users.${sanitizedEmail}.totalReads`]: increment(readsToCommit),
-      [`users.${sanitizedEmail}.lastActive`]: new Date().toISOString(),
-      [`users.${sanitizedEmail}.lastTab`]: sessionMetrics.activeTab
-    };
-
-    // Increment per tab for user and system
-    for (const [tab, count] of Object.entries(breakdownToCommit)) {
-      updates[`tabs.${tab}`] = increment(count);
-      updates[`users.${sanitizedEmail}.tabs.${tab}`] = increment(count);
+    const token = sessionMetrics.authToken;
+    if (!token) {
+      // No auth token yet — restore buffer and retry later
+      pendingBuffer.readsToAdd += reads;
+      pendingBuffer.writesToAdd += writes;
+      pendingBuffer.deletesToAdd += deletes;
+      for (const [tab, counts] of Object.entries(tabSnapshot)) {
+        if (!pendingBuffer.tabBreakdown[tab]) pendingBuffer.tabBreakdown[tab] = { reads: 0, writes: 0, deletes: 0 };
+        pendingBuffer.tabBreakdown[tab].reads += counts.reads || 0;
+        pendingBuffer.tabBreakdown[tab].writes += counts.writes || 0;
+        pendingBuffer.tabBreakdown[tab].deletes += counts.deletes || 0;
+      }
+      return;
     }
 
-    await setDoc(telemetryDocRef, updates, { merge: true });
+    // Send one batch event per tab that had activity
+    const tabEntries = Object.entries(tabSnapshot);
+
+    if (tabEntries.length === 0 && reads > 0) {
+      // Fallback: send as single event under current active tab
+      tabEntries.push([sessionMetrics.activeTab || 'overview', { reads, writes: 0, deletes: 0 }]);
+    }
+
+    const sendPromises = tabEntries.map(([tab, counts]) => {
+      const tabTotal = (counts.reads || 0) + (counts.writes || 0) + (counts.deletes || 0);
+      if (tabTotal === 0) return Promise.resolve();
+
+      // Dominant operation for this tab batch
+      const op = counts.reads > 0 ? 'read' : counts.writes > 0 ? 'write' : 'delete';
+
+      return fetch(`${API_BASE_URL}/admin/telemetry/event`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          operation: op,
+          tab,
+          count: tabTotal,
+          actorName: sessionMetrics.userName,
+        }),
+      }).catch(() => {}); // Fire and forget — never break the UI
+    });
+
+    await Promise.allSettled(sendPromises);
     sessionMetrics.lastSyncAt = Date.now();
   } catch (err) {
-    console.warn('⚠️ Telemetry sync warning:', err.message);
-    // On error, restore buffered counts to retry on next cycle
-    pendingWrites.readsToAdd += readsToCommit;
-    for (const [tab, count] of Object.entries(breakdownToCommit)) {
-      pendingWrites.tabBreakdown[tab] = (pendingWrites.tabBreakdown[tab] || 0) + count;
+    // Restore buffer on failure so data isn't lost
+    pendingBuffer.readsToAdd += reads;
+    pendingBuffer.writesToAdd += writes;
+    pendingBuffer.deletesToAdd += deletes;
+    for (const [tab, counts] of Object.entries(tabSnapshot)) {
+      if (!pendingBuffer.tabBreakdown[tab]) pendingBuffer.tabBreakdown[tab] = { reads: 0, writes: 0, deletes: 0 };
+      pendingBuffer.tabBreakdown[tab].reads += counts.reads || 0;
+      pendingBuffer.tabBreakdown[tab].writes += counts.writes || 0;
+      pendingBuffer.tabBreakdown[tab].deletes += counts.deletes || 0;
     }
+  } finally {
+    isFlushing = false;
   }
 }
 
-// Flush immediately when browser tab unloads or closes
-if (typeof window !== 'undefined') {
-  window.addEventListener('beforeunload', () => {
-    if (pendingWrites.readsToAdd > 0) {
-      flushTelemetryToFirestore();
-    }
-  });
-}
+// ─── Accessors ────────────────────────────────────────────────────────────────
 
 /**
- * Returns the current client's live session metrics (for real-time badge)
+ * Returns the current client's live session metrics for the live badge.
+ * Same API as before — backward compatible.
  */
 export function getLocalSessionMetrics() {
   return { ...sessionMetrics };
+}
+
+// ─── Beforeunload flush ───────────────────────────────────────────────────────
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', () => {
+    const totalOps = pendingBuffer.readsToAdd + pendingBuffer.writesToAdd + pendingBuffer.deletesToAdd;
+    if (totalOps > 0 && sessionMetrics.authToken) {
+      // Use fetch with keepalive:true for reliable tab-close reporting
+      // sendBeacon can't set Authorization header, so we use fetch+keepalive
+      const payload = JSON.stringify({
+        operation: pendingBuffer.readsToAdd > 0 ? 'read' : pendingBuffer.writesToAdd > 0 ? 'write' : 'delete',
+        tab: sessionMetrics.activeTab || 'overview',
+        count: totalOps,
+        actorName: sessionMetrics.userName,
+      });
+      fetch(`${API_BASE_URL}/admin/telemetry/event`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${sessionMetrics.authToken}`,
+        },
+        body: payload,
+        keepalive: true, // Key flag: allows request to outlive page close
+      }).catch(() => {});
+    }
+  });
 }

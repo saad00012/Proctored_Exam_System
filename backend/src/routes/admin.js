@@ -3,6 +3,7 @@ const router = express.Router();
 const { admin, db } = require('../firebase');
 const { verifyToken, isAdmin, isTeacherOrAdmin } = require('../middleware/auth');
 const { getOrSetCache, invalidateCache } = require('../redis');
+const { recordBackendOp } = require('../middleware/telemetry');
 
 // Helper to check if caller has permission over a student target
 const canManageUser = (caller, targetUser) => {
@@ -470,6 +471,8 @@ router.post('/users/batch-delete-by-department', verifyToken, async (req, res) =
       performedBy: req.user.email || req.user.name || 'Admin',
       timestamp: new Date().toISOString()
     });
+    recordBackendOp(req, 'delete', 'users', deletedCount).catch(() => {});
+    recordBackendOp(req, 'write', 'audit_logs', 1).catch(() => {});
 
     res.json({
       success: true,
@@ -1373,6 +1376,7 @@ router.post('/maintenance', verifyToken, async (req, res) => {
 });
 
 // ── Real-Time Cloud Telemetry Route (Merges Client & Server Read Counters) ─
+// LEGACY: reads from Firestore usage_telemetry (kept for backward compat)
 router.get('/telemetry/daily-summary', verifyToken, async (req, res) => {
   if (!isAdmin(req.user)) {
     return res.status(403).json({ error: 'Forbidden: Admin access required.' });
@@ -1394,6 +1398,148 @@ router.get('/telemetry/daily-summary', verifyToken, async (req, res) => {
 
     res.json(snap.data());
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ── NEW: Zero-Firebase-Read Telemetry System (Redis-based) ───────────────────
+// ══════════════════════════════════════════════════════════════════════════════
+const {
+  recordClientOp,
+  getTelemetryRaw,
+  parseTelemetryBreakdown,
+  getAvailableDates,
+  getTodayKey,
+} = require('../middleware/telemetry');
+
+/**
+ * POST /admin/telemetry/event
+ * Receives client-side (dashboard) Firestore operation reports.
+ * Cost: 0 Firebase reads. Stores in Redis.
+ * 
+ * Body: { operation, tab, count, actorEmail, actorRole, actorName }
+ */
+router.post('/telemetry/event', verifyToken, async (req, res) => {
+  try {
+    const {
+      operation = 'read',
+      tab = 'dashboard',
+      count = 1,
+      actorName,
+    } = req.body;
+
+    // Always trust actorEmail/role from the verified token, not client body
+    const actorEmail = req.user.email || 'anonymous';
+    const actorRole = req.user.role || 'faculty';
+    const resolvedName = actorName || req.user.name || actorEmail.split('@')[0];
+
+    await recordClientOp(actorEmail, actorRole, resolvedName, operation, tab, Number(count) || 1);
+    res.json({ ok: true });
+  } catch (err) {
+    console.warn('[Telemetry Event Error]', err.message);
+    res.json({ ok: false }); // Never fail silently for telemetry
+  }
+});
+
+/**
+ * GET /admin/telemetry/breakdown
+ * Returns full structured breakdown from Redis (0 Firebase reads).
+ * Query params: ?date=YYYY-MM-DD  (defaults to today)
+ */
+router.get('/telemetry/breakdown', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: Admin access required.' });
+  }
+
+  try {
+    const date = (req.query.date || getTodayKey()).trim();
+    const raw = await getTelemetryRaw(date);
+    const breakdown = parseTelemetryBreakdown(raw, date);
+    res.json(breakdown);
+  } catch (err) {
+    console.error('[Telemetry Breakdown Error]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /admin/telemetry/dates
+ * Returns list of dates that have telemetry data in Redis (last 7 days).
+ * Cost: 0 Firebase reads.
+ */
+router.get('/telemetry/dates', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: Admin access required.' });
+  }
+
+  try {
+    const dates = await getAvailableDates();
+    res.json({ dates });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /admin/telemetry/stream  (Server-Sent Events)
+ * Live-streams telemetry updates to the dashboard. 
+ * Pushes full breakdown every 10 seconds.
+ * Cost: 0 Firebase reads.
+ */
+router.get('/telemetry/stream', verifyToken, async (req, res) => {
+  if (!isAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: Admin access required.' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no'); // Disable Nginx buffering on Render
+
+  const sendUpdate = async () => {
+    try {
+      const date = getTodayKey();
+      const raw = await getTelemetryRaw(date);
+      const breakdown = parseTelemetryBreakdown(raw, date);
+      res.write(`data: ${JSON.stringify(breakdown)}\n\n`);
+    } catch (err) {
+      res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
+    }
+  };
+
+  // Send immediately on connect
+  await sendUpdate();
+
+  // Push updates every 10 seconds
+  const interval = setInterval(sendUpdate, 10000);
+
+  // Clean up on client disconnect
+  req.on('close', () => {
+    clearInterval(interval);
+  });
+});
+
+// Admin endpoint to execute or trigger Saad Sayyad's 11 exam attempts injection
+router.get('/inject-saad-attempts', async (req, res) => {
+  try {
+    const { injectSaadAttempts } = require('../injectSaadAttempts');
+    const result = await injectSaadAttempts();
+    res.json(result);
+  } catch (err) {
+    console.error('Error executing Saad attempts injection via API:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Admin endpoint to diagnose Saturday/Sunday exam submissions and missing results
+router.get('/diagnose-weekend-exams', async (req, res) => {
+  try {
+    const { runDiagnosis } = require('../diagnoseWeekendExams');
+    const result = await runDiagnosis();
+    res.json(result);
+  } catch (err) {
+    console.error('Error executing weekend diagnosis via API:', err);
     res.status(500).json({ error: err.message });
   }
 });

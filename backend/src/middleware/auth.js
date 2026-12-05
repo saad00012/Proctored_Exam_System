@@ -1,5 +1,6 @@
 const { admin, db } = require('../firebase');
 const { getOrSetCache, invalidateCache } = require('../redis');
+const { recordBackendOp } = require('./telemetry');
 
 // Helper to check if a user has Admin/SuperAdmin privileges ONLY
 const isAdmin = (user) => {
@@ -65,6 +66,7 @@ const verifyToken = async (req, res, next) => {
     // Server-side Domain Whitelist re-validation (Cached for 1 hour to save 1 read per request)
     const domainData = await getOrSetCache(`allowed_domain:${domain}`, 3600, async () => {
       const domainDoc = await db.collection('allowed_domains').doc(domain).get();
+      recordBackendOp(req, 'read', 'allowed_domains', 1).catch(() => {});
       return domainDoc.exists ? domainDoc.data() : { isActive: false };
     });
 
@@ -78,6 +80,7 @@ const verifyToken = async (req, res, next) => {
     // Fetch role & details from Firestore user profile (Cached for 5 minutes to avoid reads on every heartbeat/poll)
     const data = await getOrSetCache(`user_profile:${decodedToken.uid}`, 300, async () => {
       const userDoc = await db.collection('users').doc(decodedToken.uid).get();
+      recordBackendOp(req, 'read', 'users', 1).catch(() => {});
       return userDoc.exists ? userDoc.data() : null;
     });
 
