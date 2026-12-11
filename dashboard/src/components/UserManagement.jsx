@@ -409,7 +409,7 @@ function UserManagement({ user }) {
         throw new Error(data.error || 'Failed to create user');
       }
 
-      showToast(`${createRole === 'admin' ? 'Admin' : createRole === 'teacher' ? 'Teacher' : 'Student'} created successfully!`, 'success');
+      showToast(`${createRole === 'admin' ? 'Admin' : createRole === 'hod' ? 'HOD' : createRole === 'teacher' ? 'Teacher' : 'Student'} created successfully!`, 'success');
       setShowCreateModal(false);
       // Reset form
       setNewName('');
@@ -1001,6 +1001,14 @@ function UserManagement({ user }) {
                   onClick={() => setCreateRole('teacher')}
                 >
                   Teacher
+                </button>
+                <button 
+                  type="button"
+                  className={`btn ${createRole === 'hod' ? 'btn-primary' : 'btn-secondary'}`}
+                  style={{ flex: 1, padding: '0.4rem', fontSize: '0.8rem' }}
+                  onClick={() => setCreateRole('hod')}
+                >
+                  HOD
                 </button>
                 <button 
                   type="button"

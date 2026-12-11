@@ -9,7 +9,7 @@ const {
   mapQuestionRow,
   mapAttemptRow
 } = require('../pgDb');
-const { verifyToken, isAdmin, isTeacherOrAdmin } = require('../middleware/auth');
+const { verifyToken, isAdmin, isTeacherOrAdmin, isHodOrAdmin } = require('../middleware/auth');
 const { getOrSetCache, invalidateCache, publishLiveEvent, liveEventBus } = require('../redis');
 const { admin } = require('../firebase');
 
@@ -167,10 +167,82 @@ router.get('/api/users', verifyToken, async (req, res) => {
   try {
     const uRes = await pool.query('SELECT * FROM public.users ORDER BY created_at DESC');
     const users = uRes.rows.map(mapUserRow);
-    const teachers = users.filter(u => u.role === 'teacher');
-    const students = users.filter(u => u.role !== 'teacher');
+    const teachers = users.filter(u => u.role === 'teacher' || u.role === 'hod');
+    const students = users.filter(u => u.role !== 'teacher' && u.role !== 'hod' && u.role !== 'admin' && u.role !== 'superadmin');
     res.json({ students, teachers, users });
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4.5 HOD Department Overview (department-scoped KPIs & summaries)
+router.get('/api/hod/overview', verifyToken, async (req, res) => {
+  if (!isHodOrAdmin(req.user)) {
+    return res.status(403).json({ error: 'Forbidden: HOD or Admin privileges required.' });
+  }
+  try {
+    const targetDept = (isAdmin(req.user) && req.query.department)
+      ? String(req.query.department).trim()
+      : String(req.user.department || '').trim();
+
+    if (!targetDept || targetDept === 'Unassigned') {
+      return res.status(400).json({ error: 'No department assigned to this HOD account.' });
+    }
+
+    const deptLower = targetDept.toLowerCase();
+
+    const [usersRes, examsRes, papersRes, attemptsRes, violationsRes] = await Promise.all([
+      pool.query('SELECT * FROM public.users WHERE LOWER(COALESCE(department, \'\')) = $1', [deptLower]),
+      pool.query('SELECT * FROM public.exams WHERE LOWER(COALESCE(department, \'\')) = $1 ORDER BY created_at DESC', [deptLower]),
+      pool.query('SELECT * FROM public.papers WHERE LOWER(COALESCE(department, \'\')) = $1 ORDER BY created_at DESC', [deptLower]),
+      pool.query(
+        `SELECT a.* FROM public.attempts a
+         LEFT JOIN public.exams e ON a.exam_id = e.doc_id
+         WHERE LOWER(COALESCE(e.department, '')) = $1
+         ORDER BY a.started_at DESC LIMIT 200`,
+        [deptLower]
+      ),
+      pool.query(
+        `SELECT v.* FROM public.violations v
+         LEFT JOIN public.exams e ON v.exam_id = e.doc_id
+         WHERE LOWER(COALESCE(e.department, '')) = $1
+         ORDER BY v.timestamp DESC LIMIT 200`,
+        [deptLower]
+      )
+    ]);
+
+    const users = usersRes.rows.map(mapUserRow);
+    const faculty = users.filter(u => u.role === 'teacher' || u.role === 'hod');
+    const students = users.filter(u => u.role !== 'teacher' && u.role !== 'hod' && u.role !== 'admin' && u.role !== 'superadmin');
+    const exams = examsRes.rows.map(mapExamRow);
+    const papers = papersRes.rows.map(mapPaperRow);
+    const attempts = attemptsRes.rows.map(mapAttemptRow);
+
+    const activeSessions = attempts.filter(a => a.status === 'in_progress' || a.status === 'active').length;
+    const completedAttempts = attempts.filter(a => typeof a.score === 'number');
+    const avgScore = completedAttempts.length > 0
+      ? Math.round((completedAttempts.reduce((acc, a) => acc + a.score, 0) / completedAttempts.length) * 10) / 10
+      : 0;
+
+    res.json({
+      department: targetDept,
+      kpis: {
+        totalStudents: students.length,
+        totalFaculty: faculty.length,
+        totalExams: exams.length,
+        totalPapers: papers.length,
+        activeSessions,
+        avgScore,
+        totalViolations: violationsRes.rows.length
+      },
+      faculty,
+      students,
+      exams,
+      papers,
+      recentAttempts: attempts.slice(0, 20)
+    });
+  } catch (err) {
+    console.error('Error in /api/hod/overview:', err);
     res.status(500).json({ error: err.message });
   }
 });

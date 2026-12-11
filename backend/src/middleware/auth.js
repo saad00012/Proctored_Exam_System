@@ -18,13 +18,14 @@ const isAdmin = (user) => {
   );
 };
 
-// Helper to check if a user has faculty/teacher/admin privileges
+// Helper to check if a user has faculty/teacher/hod/admin privileges
 const isTeacherOrAdmin = (user) => {
   if (!user) return false;
   const role = (user.role || '').toLowerCase();
   const email = (user.email || '').toLowerCase();
   return (
     role === 'teacher' ||
+    role === 'hod' ||
     role === 'admin' ||
     role === 'superadmin' ||
     role === 'faculty' ||
@@ -36,6 +37,13 @@ const isTeacherOrAdmin = (user) => {
     email === 'school@dnyanshree.edu.in' ||
     email === 'yash.chiplunkar@dnyanshree.edu.in'
   );
+};
+
+// Helper to check if a user has HOD or Admin privileges
+const isHodOrAdmin = (user) => {
+  if (!user) return false;
+  const role = (user.role || '').toLowerCase();
+  return role === 'hod' || isAdmin(user);
 };
 
 const isAdminOrTeacher = isTeacherOrAdmin;
@@ -92,7 +100,7 @@ const verifyToken = async (req, res, next) => {
         return res.status(403).json({ error: 'Forbidden: Your account has been suspended by the administrator. Contact your exam coordinator.' });
       }
       const rawRole = (data.role || '').toLowerCase();
-      req.user.role = (rawRole === 'teacher' || rawRole === 'admin' || rawRole === 'superadmin' || rawRole === 'faculty')
+      req.user.role = (rawRole === 'teacher' || rawRole === 'hod' || rawRole === 'admin' || rawRole === 'superadmin' || rawRole === 'faculty')
         ? rawRole
         : (data.role || 'student');
       req.user.name = data.name || decodedToken.name || (email ? email.split('@')[0] : 'User');
@@ -169,5 +177,6 @@ module.exports = {
   verifyToken,
   isAdmin,
   isTeacherOrAdmin,
-  isAdminOrTeacher
+  isAdminOrTeacher,
+  isHodOrAdmin
 };

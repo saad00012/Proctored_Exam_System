@@ -20,6 +20,7 @@ import ArchiveVault from './components/ArchiveVault';
 import ResourceAnalytics from './components/ResourceAnalytics';
 import OverviewTab from './components/OverviewTab';
 import AdminControlHub from './components/AdminControlHub';
+import HodDashboard from './components/HodDashboard';
 import API_BASE_URL from './config';
 import { parseApiResponse } from './utils/api';
 import { setTelemetryActiveTab } from './utils/telemetry';
@@ -348,6 +349,7 @@ function App() {
                        role === 'admin' || 
                        user?.email?.toLowerCase().includes('admin') || 
                        user?.email === 'yash.chiplunkar@dnyanshree.edu.in';
+  const isHod = !isSuperAdmin && role === 'hod';
 
   // Role-Based Maintenance Gate: Non-admin users see full maintenance screen
   if (maintenanceConfig?.enabled && !isSuperAdmin) {
@@ -420,7 +422,7 @@ function App() {
           <div className="sidebar-logo-icon">🛡️</div>
           <div>
             <div className="sidebar-logo-text">DIET Proctor</div>
-            <div className="sidebar-logo-sub">{isSuperAdmin ? 'Super Admin' : 'Faculty Console'}</div>
+            <div className="sidebar-logo-sub">{isSuperAdmin ? 'Super Admin' : isHod ? 'HOD Console' : 'Faculty Console'}</div>
           </div>
         </div>
 
@@ -484,6 +486,42 @@ function App() {
           >
             <span className="sidebar-icon" aria-hidden="true">👥</span> Students Directory
           </button>
+
+          {isHod && (
+            <>
+              <p className="sidebar-section-label" style={{ marginTop: '0.85rem' }}>HOD Console</p>
+              <button
+                className={`sidebar-link ${activeTab === 'hod-overview' ? 'active' : ''}`}
+                onClick={() => handleTabChange('hod-overview')}
+              >
+                <span className="nav-icon">🏛️</span> Dept Overview
+              </button>
+              <button
+                className={`sidebar-link ${activeTab === 'hod-faculty' ? 'active' : ''}`}
+                onClick={() => handleTabChange('hod-faculty')}
+              >
+                <span className="nav-icon">👨‍🏫</span> Dept Faculty
+              </button>
+              <button
+                className={`sidebar-link ${activeTab === 'hod-students' ? 'active' : ''}`}
+                onClick={() => handleTabChange('hod-students')}
+              >
+                <span className="nav-icon">🎓</span> Dept Students
+              </button>
+              <button
+                className={`sidebar-link ${activeTab === 'hod-exams' ? 'active' : ''}`}
+                onClick={() => handleTabChange('hod-exams')}
+              >
+                <span className="nav-icon">📝</span> Dept Exams
+              </button>
+              <button
+                className={`sidebar-link ${activeTab === 'hod-monitor' ? 'active' : ''}`}
+                onClick={() => handleTabChange('hod-monitor')}
+              >
+                <span className="nav-icon">📡</span> Dept Monitor
+              </button>
+            </>
+          )}
 
           {!isSuperAdmin && (
             <button
@@ -612,7 +650,7 @@ function App() {
               {user.name}
             </p>
             <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-              {isSuperAdmin ? 'Super Admin' : 'Faculty / Teacher'}
+              {isSuperAdmin ? 'Super Admin' : isHod ? `HOD (${user?.department || 'Dept'})` : 'Faculty / Teacher'}
             </p>
           </div>
           <button
@@ -1027,6 +1065,17 @@ function App() {
         })()}
 
         {/* Tab Views */}
+        {isHod && activeTab.startsWith('hod-') && (
+          <HodDashboard
+            user={user}
+            activeTab={activeTab}
+            exams={exams}
+            papers={papers}
+            students={students}
+            teachers={teachers}
+            attempts={attempts}
+          />
+        )}
         {activeTab === 'overview' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
             <div>
