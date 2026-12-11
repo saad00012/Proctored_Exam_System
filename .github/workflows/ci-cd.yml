@@ -1,0 +1,199 @@
+name: CI/CD - Proctored Exam VPS
+
+on:
+  push:
+    branches:
+      - vps-migration
+      - main
+  pull_request:
+    branches:
+      - vps-migration
+      - main
+  workflow_dispatch:
+
+jobs:
+  backend-test:
+    name: Backend Lint & Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      valkey:
+        image: valkey/valkey:9-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install PostgreSQL client & initialize schema
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d postgres -f local-dev/init-db.sql
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Syntax check backend JS files
+        working-directory: backend
+        run: npm run lint
+
+      - name: Run backend integration tests
+        working-directory: backend
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+          SUPABASE_DB_SSL: "false"
+          REDIS_URL: redis://127.0.0.1:6379
+        run: npm test
+
+  dashboard-build:
+    name: Dashboard Lint & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install dashboard dependencies
+        working-directory: dashboard
+        run: npm ci
+
+      - name: Lint dashboard
+        working-directory: dashboard
+        run: npm run lint
+
+      - name: Build dashboard
+        working-directory: dashboard
+        env:
+          VITE_API_URL: ${{ secrets.VITE_API_URL || 'https://api-vps.dnyanshree.edu.in' }}
+        run: npm run build
+
+  android-build:
+    name: Android Debug Build & Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            echo "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+          else
+            cat <<'EOF' > android/app/google-services.json
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "proctored-exam-ci-placeholder",
+              "storage_bucket": "proctored-exam-ci-placeholder.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                  "android_client_info": {
+                    "package_name": "edu.dnyanshree.exam"
+                  }
+                },
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyCIPlaceholderKeyForBuildOnly0000000"
+                  }
+                ]
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
+          fi
+
+      - name: Build Debug APK & Run Unit Tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug testDebugUnitTest --no-daemon
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+  deploy-vps-staging:
+    name: Trigger Coolify VPS Staging Deploy
+    if: github.event_name == 'push' && github.ref == 'refs/heads/vps-migration'
+    needs: [backend-test, dashboard-build, android-build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Trigger Coolify Backend Webhook
+        if: ${{ secrets.COOLIFY_BACKEND_WEBHOOK != '' }}
+        env:
+          WEBHOOK_URL: ${{ secrets.COOLIFY_BACKEND_WEBHOOK }}
+          API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+        run: |
+          if [ -n "$API_TOKEN" ]; then
+            curl -fsSL -X GET -H "Authorization: Bearer $API_TOKEN" "$WEBHOOK_URL"
+          else
+            curl -fsSL -X GET "$WEBHOOK_URL"
+          fi
+
+      - name: Trigger Coolify Dashboard Webhook
+        if: ${{ secrets.COOLIFY_DASHBOARD_WEBHOOK != '' }}
+        env:
+          WEBHOOK_URL: ${{ secrets.COOLIFY_DASHBOARD_WEBHOOK }}
+          API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+        run: |
+          if [ -n "$API_TOKEN" ]; then
+            curl -fsSL -X GET -H "Authorization: Bearer $API_TOKEN" "$WEBHOOK_URL"
+          else
+            curl -fsSL -X GET "$WEBHOOK_URL"
+          fi

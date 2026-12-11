@@ -150,28 +150,17 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Internal Server Error' });
 });
 
-// Start Background Auto-Submit Sweep (Throttled to 3 minutes to avoid burning Firestore read quotas)
-startSweepService(180000);
+if (require.main === module) {
+  // Start Background Auto-Submit Sweep
+  startSweepService(180000);
 
-// Start Automated Weekly Archival Service
-startWeeklyBackupService();
+  // Start Automated Weekly Archival Service
+  startWeeklyBackupService();
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-// Start Server
-app.listen(PORT, () => {
-  console.log(`🚀 Proctored Exam API Server running on http://localhost:${PORT}`);
-});
+  // Start Server
+  app.listen(PORT, () => {
+    console.log(`🚀 Proctored Exam API Server running on http://localhost:${PORT}`);
+  });
+}
 
 module.exports = app;
